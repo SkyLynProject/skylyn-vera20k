@@ -91,3 +91,27 @@ python -B -m unittest discover -s tools -p test_native_smoke.py
 3.  Execute / 执行：小批次移动，纯移动与行为改动分开；保持可回滚。
 4.  Verify / 验证：链接、清单、哈希、构建、相关测试；记录退出码。
 5.  Handoff / 交接：变更文件、原因、命令、结果、Not Run、遗留风险及下一步。 不得伪造证据或把历史结果冒充当前结果。Never fabricate or relabel historical evidence as current.
+
+## 9. 跨项目成果共享 / Cross-project sharing
+
+已批准的 SkyLyn 跨项目协作约定见 `../skylyn/SHARING.zh.md` / `../skylyn/SHARING.md`
+（v1.0，2026-12-23）；统一成果目录为 `../skylyn-reference/sharing/`，
+登记格式见 `../skylyn-reference/sharing/CONTRIBUTION-SCHEMA.md`。
+本约定仅约束研发协作，不新增游戏内权限，不修改冻结 v2.0 规范，
+不强制抽离公共 SDK，也不要求立即采用其他项目代码。
+
+- 贡献入口 / Contribute：发现有跨项目价值的成果（含失败与负面证据）时，
+  在功能验收或研究里程碑前按固定 commit + 相对路径或不可变归档 SHA256 登记到
+  `../skylyn-reference/sharing/records/`；未经授权不得直接改动其他仓库，
+  可先在本地交接中给出精确修订与来源哈希。
+- 采用与反馈 / Adopt & feedback：引入共享实现或方法时，追加事件到
+  `../skylyn-reference/sharing/adoptions/`，记录精确修订、采用方式、
+  本地 commit、适用差额、许可复核与本地验证结果；缺陷与撤回通知写入
+  `../skylyn-reference/sharing/notices/`。
+- 当前边界：首个登记成果 `skylyn-reference:regression-governance@1`（RG）
+  离线验证 PASS，本项目真实宿主验证 UNTESTED；不要求立即采用或运行全量测试。
+- 许可与披露：许可未核验的源码片段及未公开交接材料不得复制、发布或传播。
+
+Approved cross-project sharing agreement (v1.0, 2026-12-23) and local catalog
+entries above govern collaboration only; no runtime authority, SDK mandate,
+immediate RG adoption or cross-repository edits are implied.
