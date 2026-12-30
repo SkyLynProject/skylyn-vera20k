@@ -996,7 +996,8 @@ impl Runtime{
                 return match self.w15_collect_new_tasks(f,passes::SPECIALIST,tasks,
                     &std::collections::BTreeSet::new(),DomainCollectOptions::default()){
                     DomainCollectResult::Collected(_)=>(Report::Waiting,true),
-                    DomainCollectResult::Deferred|DomainCollectResult::Rejected=>{
+                    DomainCollectResult::Deferred=>(Report::Waiting,false),
+                    DomainCollectResult::Rejected=>{
                         self.specialist.groups.retry.insert(site_raw,f.now.saturating_add(90));
                         (Report::Waiting,false)
                     }

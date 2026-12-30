@@ -1,4 +1,11 @@
 //! Shared seat projection. No partial census may authorize expenditure.
+use std::collections::BTreeSet;
+/// Safety floor kept immediately before a native order call. The Port's
+/// prechecks themselves are metered (~30-55k on a busy production yard), so
+/// requiring the full survey MIN_BUDGET (90k) *after* those prechecks wrongly
+/// rejects an already W15-approved order. 25k remains ample for one native
+/// entry/order call; survey/Finder/apply gates keep MIN_BUDGET.
+const PORT_SEND_FLOOR: i32 = 25_000;
 pub(super) struct Port<'a> {
     pub(super) native_ticket: Option<skylyn::core::NativeTicket>,
     /// Per-actor authority book for live submission recheck (None only for
@@ -49,9 +56,19 @@ pub(super) struct Port<'a> {
 }
 
 #[path = "host/frame_scheduler.rs"]
-mod frame_scheduler;
+pub(super) mod frame_scheduler;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderAdmit { Run, Duplicate, Rewind }
+pub(super) fn render_admit(session: u64, seat: i64, frame: u64) -> RenderAdmit {
+    match frame_scheduler::host_render_admit(session, seat, frame) {
+        frame_scheduler::FrameDedupDecision::Run => RenderAdmit::Run,
+        frame_scheduler::FrameDedupDecision::Duplicate => RenderAdmit::Duplicate,
+        frame_scheduler::FrameDedupDecision::Rewind => RenderAdmit::Rewind,
+    }
+}
 #[path = "host/intent_bridge.rs"]
-mod intent_bridge;
+pub(super) mod intent_bridge;
+pub(super) use intent_bridge::IntentBridge;
 #[path = "host/projection_sync.rs"]
 pub(super) mod projection_sync;
 #[path = "host/aux_production.rs"]
@@ -120,6 +137,7 @@ pub(super) fn client_role_revocation_fact() -> (Fact<bool>, bool) {
 // StandardPlayer uses the new seat-gated OreStock; Copilot keeps client Ore.
 use skylyn::core::snapshot::{IdentityLedger, Incomplete, Scan, scan};
 use skylyn::core::{ActorAuthorityBook, ActorFacts, ExecutionProtocol, Fact, HandId, ManualHolds, NativeReceipt};
+use skylyn::core::intent_queue::{IntentStage, PendingReason, QueueStamp, TargetRef, ValidationContext};
 use skylyn::ra2::runtime::reinforce::Product;
 use skylyn::ra2::runtime::{
     Asset, AuxiliaryLines, HostSnapshot, Line, Offer, Order as Request, Report, Role, Runtime,
@@ -320,6 +338,36 @@ pub(super) struct Session {
     pub expires: u64,
     /// Incremental bounded projection store (100-unit slices per callback).
     pub projection: projection_sync::ProjectionSync,
+    /// Session-local incremental own roster for seats above the small complete
+    /// survey threshold. Only a bounded fresh slice is read per heavy tick;
+    /// unsliced cached actors are never advertised as fresh/ready.
+    pub large_roster: std::cell::RefCell<LargeRoster>,
+    /// Fresh own slice handed from the last successful survey to an off-phase
+    /// callback for incremental ProjectionStore queuing (never on heavy frame).
+    pub pending_own_feed: Vec<(i64, i64)>,
+}
+const LARGE_ROSTER_THRESHOLD: usize = 32;
+const LARGE_ROSTER_SLICE: usize = 24;
+#[derive(Clone, Copy)]
+pub(super) struct CachedAsset {
+    ty: i64,
+    role: Role,
+    cell: CellKey,
+    ready: bool,
+    radar: bool,
+}
+#[derive(Default)]
+pub(super) struct LargeRoster {
+    handles: Vec<i64>,
+    /// Last handle scanned in this rotation; preserved across roster churn so
+    /// a new birth/death never resets fairness back to the first 24 handles.
+    last_scanned: Option<i64>,
+    assets: BTreeMap<i64, CachedAsset>,
+    /// Handles observed alive/dead in the current rotation; a full set lets the
+    /// identity ledger finalize one complete cycle (prune absent, clear withheld).
+    refreshed: BTreeSet<i64>,
+    dead: BTreeSet<i64>,
+    cycle_session: Option<u64>,
 }
 // Exact last complete authority observation. The authority book's only
 // per-frame side effect for unchanged facts is the diagnostic observed_at
@@ -522,7 +570,7 @@ fn survey(
     me: House,
     now: u64,
     identities: &mut IdentityLedger,
-) -> Option<HostSnapshot> {
+) -> Option<(HostSnapshot, Vec<(i64, i64)>)> {
     let mut auth = Authority {
         epoch: st.epoch,
         ..Default::default()
@@ -543,10 +591,11 @@ fn survey(
     } else {
         (line(me)?, AuxiliaryLines::default(), None)
     };
-    // Same-frame cursor only: 128*16 permits up to 2048 returned own
-    // handles. Scan all owned objects (not only OnMap=1) so native-limbo
-    // actors retain identity/authority; only OnMap=1 rows enter the roster.
-    let own = pages::<128>(Find::objects().owned_by(me), 16);
+    // Same-frame cursor only: fetch the legal owned handle set (128 * 200
+    // pages maximum). Small seats keep the complete-census path; larger
+    // seats consume a bounded rotating slice and never treat unrefreshed
+    // cached actors as fresh or remove absent identities.
+    let own = pages::<128>(Find::objects().owned_by(me), 200);
     let page_count = own.pages;
     let handles = match own.complete() {
         Ok(handles) => handles,
@@ -559,38 +608,78 @@ fn survey(
             return None;
         }
     };
-    // Bounded survey safety: a partial census is never allowed to authorize
-    // spending or remove live actors. Above this cap the callback explicitly
-    // defers (scheduler Backpressure) instead of projecting an unbounded row
-    // set inside one 500k-op frame. Incremental ProjectionBatch slices are the
-    // follow-up path for larger seats.
-    const SURVEY_OWN_HANDLE_CAP: usize = 100;
-    if handles.len() > SURVEY_OWN_HANDLE_CAP {
-        OWN_CENSUS_DEFERRED.with(|c| c.set(true));
-        if AUTONOMOUS && now % 600 < 15 {
-            client::log(&format!("skylyn own census deferred: {} handles > cap {SURVEY_OWN_HANDLE_CAP}", handles.len()));
+    let large_mode = handles.len() > LARGE_ROSTER_THRESHOLD;
+    let mut scan_handles = handles.clone();
+    if large_mode {
+        if client::budget_left() < MIN_BUDGET + 80_000 {
+            OWN_CENSUS_DEFERRED.with(|c| c.set(true));
+            return None;
         }
-        return None;
-    }
-    // Bounded own-census guard: the per-handle authority/row loops cost
-    // ~6k guest ops each. A large own army must not run into a budget trap
-    // inside survey; defer cleanly this callback instead (explicit log and
-    // coverage), preserving identity continuity. Incremental ProjectionStore
-    // slices can replace this guard later.
-    if !own_census_within_budget(handles.len(), client::budget_left()) {
-        OWN_CENSUS_DEFERRED.with(|c| c.set(true));
+        let mut cache = session.large_roster.borrow_mut();
+        if cache.handles != handles {
+            cache.handles = handles.clone();
+            let current: BTreeSet<i64> = handles.iter().copied().collect();
+            cache.assets.retain(|raw, _| current.contains(raw));
+            cache.refreshed.retain(|raw| current.contains(raw));
+            cache.dead.retain(|raw| current.contains(raw));
+            // The handle list is a complete same-frame owned census: handles
+            // no longer present are retired immediately, not after a rotation.
+            identities.retire_absent(&current);
+        }
+        if cache.cycle_session != Some(st.session) {
+            cache.cycle_session = Some(st.session);
+            cache.refreshed.clear();
+            cache.dead.clear();
+        }
+        let total = cache.handles.len();
+        let start = match cache.last_scanned {
+            Some(last) => {
+                let i = cache.handles.partition_point(|h| *h <= last);
+                if i >= total { 0 } else { i }
+            }
+            None => 0,
+        };
+        if start == 0 && cache.last_scanned.is_some() {
+            cache.refreshed.clear();
+            cache.dead.clear();
+        }
+        let take = LARGE_ROSTER_SLICE.min(total);
+        scan_handles.clear();
+        for i in 0..take {
+            scan_handles.push(cache.handles[(start + i) % total]);
+        }
         if AUTONOMOUS && now % 600 < 15 {
             client::log(&format!(
-                "skylyn own census deferred handles={} budget={}",
-                handles.len(), client::budget_left()
+                "skylyn incremental roster total={} slice={} start={}",
+                total, take, start
             ));
         }
-        return None;
+    } else {
+        // Small complete-census safety: keep the existing conservative gate.
+        const SURVEY_OWN_HANDLE_CAP: usize = 100;
+        if handles.len() > SURVEY_OWN_HANDLE_CAP {
+            OWN_CENSUS_DEFERRED.with(|c| c.set(true));
+            return None;
+        }
+        if !own_census_within_budget(handles.len(), client::budget_left()) {
+            OWN_CENSUS_DEFERRED.with(|c| c.set(true));
+            if AUTONOMOUS && now % 600 < 15 {
+                client::log(&format!(
+                    "skylyn own census deferred handles={} budget={}",
+                    handles.len(), client::budget_left()
+                ));
+            }
+            return None;
+        }
     }
-    let mut owned_rows = Vec::with_capacity(handles.len());
-    let mut rows = Vec::with_capacity(handles.len());
-    for &raw in &handles {
+    let scanned: BTreeSet<i64> = scan_handles.iter().copied().collect();
+    let mut owned_rows = Vec::with_capacity(scan_handles.len());
+    let mut rows = Vec::with_capacity(scan_handles.len());
+    let mut fresh_own_rows: Vec<(i64, i64)> = Vec::new();
+    let mut dead_now: Vec<i64> = Vec::new();
+    for &raw in &scan_handles {
         if client::budget_left() < MIN_BUDGET {
+            OWN_CENSUS_DEFERRED.with(|c| c.set(true));
             return None;
         }
         let unit = Techno(raw);
@@ -599,20 +688,25 @@ fn survey(
             owned_rows.push((raw, ty));
             if client::get(unit, Prop::OnMap).ok()? == 1 {
                 rows.push((raw, ty));
+                fresh_own_rows.push((raw, ty));
             }
+        } else {
+            dead_now.push(raw);
         }
     }
     if client::budget_left() < MIN_BUDGET + 40_000 {
+        OWN_CENSUS_DEFERRED.with(|c| c.set(true));
         return None;
     }
-    let stamp = identities
-        .observe(
-            st.session,
-            now,
-            u64::try_from(client::frame()).ok()?,
-            owned_rows.iter().copied(),
+    let stamp = if large_mode {
+        identities.observe_incremental(
+            st.session, now, u64::try_from(client::frame()).ok()?, owned_rows.iter().copied(),
         )
-        .ok()?;
+    } else {
+        identities.observe(
+            st.session, now, u64::try_from(client::frame()).ok()?, owned_rows.iter().copied(),
+        )
+    }.ok()?;
     let mut objects = vec![];
     let mut own_types = Vec::with_capacity(rows.len());
     // Per-actor AUTH-01/04 book over the complete owned-alive census
@@ -664,6 +758,7 @@ fn survey(
             }
         }
     }
+    let mut fresh_asset_cache: Vec<(i64, CachedAsset)> = Vec::new();
     for &(raw, ty) in &rows {
         if client::budget_left() < MIN_BUDGET {
             return None;
@@ -708,14 +803,76 @@ fn survey(
                 auth.allowed.insert((id,Domain::Production));
             }
         }
+        let radar = radar(TypeRef(ty), role);
         assets.push(Asset {
             id,
             ty,
             role,
             cell,
             ready,
-            radar: radar(TypeRef(ty), role),
+            radar,
         });
+        if large_mode {
+            fresh_asset_cache.push((raw, CachedAsset { ty, role, cell, ready, radar }));
+        }
+    }
+    if large_mode {
+        // Only replace cache entries after the fresh slice reads succeeded.
+        {
+            let mut cache = session.large_roster.borrow_mut();
+            for raw in &scanned {
+                cache.assets.remove(raw);
+            }
+        }
+        // Known but unrefreshed actors remain visible only as stale, not-ready
+        // planner rows so aggregate counts are not lost; only this slice may
+        // produce new ready/attack decisions, and native admission revalidates
+        // every command.
+        {
+            let cache = session.large_roster.borrow();
+            for (raw, cached) in &cache.assets {
+                if scanned.contains(raw) { continue; }
+                let Some(id) = identities.own(*raw).map(|entry| entry.id) else { continue; };
+                assets.push(Asset {
+                    id,
+                    ty: cached.ty,
+                    role: cached.role,
+                    cell: cached.cell,
+                    ready: false,
+                    radar: cached.radar,
+                });
+            }
+        }
+        identities.withhold_handles(dead_now.iter().copied());
+        let mut cycle_complete = false;
+        let mut cycle_current: BTreeSet<i64> = BTreeSet::new();
+        {
+            let mut cache = session.large_roster.borrow_mut();
+            for (raw, cached) in fresh_asset_cache {
+                cache.assets.insert(raw, cached);
+                cache.refreshed.insert(raw);
+                cache.dead.remove(&raw);
+            }
+            for raw in &dead_now {
+                cache.refreshed.insert(*raw);
+                cache.dead.insert(*raw);
+            }
+            cache.last_scanned = scan_handles.last().copied();
+            cycle_complete = cache.handles.iter().all(|h| cache.refreshed.contains(h) || cache.dead.contains(h));
+            if cycle_complete {
+                cycle_current = cache.handles.iter().copied()
+                    .filter(|h| !cache.dead.contains(h)).collect();
+            }
+        }
+        if cycle_complete && identities.finish_incremental_cycle(st.session, &cycle_current) {
+            let mut cache = session.large_roster.borrow_mut();
+            cache.refreshed.clear();
+            cache.dead.clear();
+        }
+        own_types.clear();
+        for (_, entry) in identities.entries() {
+            own_types.push((entry.id, entry.ty));
+        }
     }
     {
         let group_scope = match st.delegation.group_scope {
@@ -737,7 +894,7 @@ fn survey(
         });
         if !same {
             let mut book = session.authority.borrow_mut();
-            let _deltas = book.observe_frame(now, &st.delegation, authority_facts.clone(), &authority_holds, true);
+            let _deltas = book.observe_frame(now, &st.delegation, authority_facts.clone(), &authority_holds, !large_mode);
             drop(book);
             AUTHORITY_OBSERVATION.with(|c| *c.borrow_mut() = Some((
                 book_ptr, st.session, st.epoch, me.0, st.delegation.production,
@@ -813,7 +970,7 @@ fn survey(
         &&assets.iter().any(|a|a.ready&&a.role==Role::Yard)
         &&assets.iter().all(|a|!matches!(a.role,Role::Maker(_)));
     let front_contacts = if ((tactical||maker_phase) || (!AUTONOMOUS && session.combat)) && target.is_none()
-        && client::budget_left() >= 310_000 {
+        && client::budget_left() >= if AUTONOMOUS { 220_000 } else { 310_000 } {
         front::contacts(me)
     } else {
         None
@@ -990,7 +1147,7 @@ fn survey(
     let front_projection = if st.run.as_ref()?.combat
         && if AUTONOMOUS {
             tactical && !mobility_phase && !specialist_phase && expansion_quote.is_none()
-                && front_contacts.is_some() && client::budget_left() >= 300_000
+                && front_contacts.is_some() && client::budget_left() >= 180_000
         } else {
             client::budget_left() >= 150_000
         }
@@ -1150,10 +1307,17 @@ fn survey(
     if u64::try_from(client::frame()).ok()? != stamp.tick {
         return None;
     }
-    Some(HostSnapshot {
+    let own_handles = if large_mode {
+        // Retired/withheld handles are not advertised; only the current legal
+        // owned handle census (entries are always a subset of it).
+        handles.clone()
+    } else {
+        rows.iter().map(|(raw, _)| *raw).collect()
+    };
+    Some((HostSnapshot {
         native_production,
         stamp,
-        own_handles: rows.iter().map(|(raw, _)| *raw).collect(),
+        own_handles,
         own_pages: page_count,
         own_types,
         auxiliary,
@@ -1178,7 +1342,7 @@ fn survey(
         site: target,
         cash,
         district,
-    })
+    }, fresh_own_rows))
 }
 impl CommandSink<Request> for Port<'_> {
     /// P0-05: the standard-seat Bot Host returns exact ingress tickets and
@@ -1279,7 +1443,7 @@ impl CommandSink<Request> for Port<'_> {
         if id.session != self.session
             || protected.contains(&id.native)||(!unselected(u) && !selected_probe)
             || dual&&!grant.domain_enabled(Domain::Production)
-            || client::budget_left() < MIN_BUDGET
+            || client::budget_left() < PORT_SEND_FLOOR
             || client::get(u, Prop::Owner) != Ok(me.0)
             || client::get(u, Prop::OnMap) != Ok(1)
             || !client::get(u, Prop::HealthPercent).is_ok_and(|hp| hp > 0)
@@ -1292,8 +1456,8 @@ impl CommandSink<Request> for Port<'_> {
         };
         if !self
             .identities
-            .and_then(|ledger| ledger.own(id.native))
-            .is_some_and(|current| current.id == id && current.ty == t)
+            .and_then(|ledger| ledger.own(id.native).map(|current| (current, ledger.seen_at(id.native))))
+            .is_some_and(|(current, seen)| current.id == id && current.ty == t && seen == Some(self.frame))
         {
             return false;
         }
@@ -1359,7 +1523,7 @@ impl CommandSink<Request> for Port<'_> {
                     self.identities) {
                 return false;
             }
-            let (accepted, ticket) = if client::budget_left() >= MIN_BUDGET
+            let (accepted, ticket) = if client::budget_left() >= PORT_SEND_FLOOR
                 && u64::try_from(client::frame()).ok() == Some(self.frame)
                 && unselected(u)
             {
@@ -1621,7 +1785,7 @@ impl CommandSink<Request> for Port<'_> {
                 Order::deploy_mcv(&units)
             }
             Request::RecoverHarvest{ty,at,cell}
-                if AUTONOMOUS&&ty==t&&role==Some(Role::Truck)
+                if ty==t&&role==Some(Role::Truck)
                     &&self.observed_economy.is_some_and(|f|f.at==self.frame&&f.miners.iter().any(|s|s.id==id&&s.ty==ty&&s.at==at&&s.stalled))
                     &&economy_ops::stalled(u,at)&&client::get(Cell(cell.0),Prop::Revealed)==Ok(1)&&service::zone(TypeRef(t)).is_some_and(|z|service::reachable(Cell(at.0),Cell(cell.0),z))=>{
                 Order::harvest(&units,Cell(cell.0))
@@ -1911,7 +2075,7 @@ impl CommandSink<Request> for Port<'_> {
             },
             _ => 0,
         };
-        let (accepted, ticket) = if client::budget_left() >= MIN_BUDGET
+        let (accepted, ticket) = if client::budget_left() >= PORT_SEND_FLOOR
             && u64::try_from(client::frame()).ok()==Some(self.frame)
             && (unselected(u) || selected_probe)
         {
@@ -1937,6 +2101,64 @@ fn advance_budget_allows(budget_left: i32) -> bool {
 fn budget_deferral_log_due(skipped: u64, now: u64) -> bool {
     skipped == 1 || now % 600 < 15
 }
+/// TTL for logical intents staged from W15 collect proposals (logical ticks).
+const STAGED_INTENT_TTL: u64 = 600;
+
+/// Run-intent bridge stamp shared with the adapter main-thread helper.
+fn run_intent_stamp(st: &State) -> QueueStamp {
+    QueueStamp { session: st.session, grant: st.epoch, authority_epoch: st.epoch, rule_digest: 0 }
+}
+fn run_intent_config() -> intent_bridge::BridgeConfig {
+    intent_bridge::BridgeConfig {
+        max_orders_per_frame: 100,
+        max_unit_entries_per_frame: 100,
+        max_validations_per_frame: 100,
+        ..intent_bridge::BridgeConfig::default()
+    }
+}
+fn ensure_run_intents(st: &mut State) -> &mut intent_bridge::IntentBridge {
+    let stamp = run_intent_stamp(st);
+    let config = run_intent_config();
+    st.run_intents.get_or_insert_with(|| intent_bridge::IntentBridge::new(stamp, config))
+}
+/// Current-fact validation context from the heavy-frame survey + authority
+/// book, then bounded 100-order/100-unit drain into final-admission work.
+/// Target legality itself stays with final W15/Gateway and Port checks.
+fn drain_run_intents(st: &mut State, identities: &IdentityLedger,
+    protected: &BTreeSet<i64>, now: u64, budget_left: i32) -> Vec<intent_bridge::StagedIntent> {
+    let authority = st.run.as_ref().map(|session| session.authority.clone());
+    let stamp = run_intent_stamp(st);
+    let intents = ensure_run_intents(st);
+    let _ = intents.observe_context(stamp);
+    let Some(authority) = authority else { return Vec::new(); };
+    let actor_live = |a: ActorId| identities.own(a.native).is_some_and(|i| i.id == a);
+    let actor_authorized = |a: ActorId, d: Domain| {
+        if protected.contains(&a.native) { return false; }
+        if !identities.own(a.native).is_some_and(|i| i.id == a) { return false; }
+        let book = authority.borrow();
+        book.current_epoch(a).is_some_and(|epoch| book.admit(a, d, epoch).is_ok())
+    };
+    let target_valid = |_: &TargetRef| true;
+    let quota_available = if AUTONOMOUS {
+        budget_left >= ADVANCE_RESERVE
+    } else {
+        budget_left >= ADVANCE_RESERVE_NON_AUTONOMOUS
+    };
+    let ctx = ValidationContext {
+        now,
+        actor_live: &actor_live,
+        actor_authorized: &actor_authorized,
+        target_valid: &target_valid,
+        quota_available,
+    };
+    intents.drain_batch(now, intent_bridge::BridgeBudget::new(100, 100), &ctx).intents
+}
+struct RunIntentGate {
+    staged: Vec<intent_bridge::StagedIntent>,
+    admitted: Vec<bool>,
+    admitted_actors: BTreeSet<ActorId>,
+    deferred: Vec<skylyn::core::Proposal<skylyn::ra2::runtime::Order>>,
+}
 pub(super) fn tick(st: &mut State, now: u64) {
     let Some(session) = st.run.as_ref() else {
         return;
@@ -1947,15 +2169,20 @@ pub(super) fn tick(st: &mut State, now: u64) {
         announce("SkyLyn: opening expired or authority lost");
         return;
     };
-    // Lightweight deterministic per-session cadence: the heavy survey+advance
-    // planner runs only every 15 simulation frames. All other frames return
-    // after cheap projection work; no full phase queue is cycled inside the
-    // wasm callback (marker draining measured ~100-140k guest ops/frame).
-    // BudgetWindow/WorkQueue/FrameScheduler remain the core scheduler and are
-    // exercised by adapter tests; the production tick uses this bounded gate.
-    let heavy = now >= st.run.as_ref().unwrap().next;
+    // Production per-frame scheduler entry: one real-meter Tick callback;
+    // due Strategy phase dispatches cheaply from the cached fixed-phase handle.
+    // Non-due callbacks do only bounded projection work and return.
+    let Some(_frame_guard) = frame_scheduler::host_frame_begin(me.0, st.session, now) else {
+        return;
+    };
+    let strategy_slice = match frame_scheduler::host_planning_available() {
+        Some(avail) if avail >= ADVANCE_RESERVE as u64 => frame_scheduler::host_next_phase_slice_with_estimate(
+            frame_scheduler::Phase::Strategy, Some(avail)),
+        _ => None,
+    };
+    let heavy = strategy_slice.is_some();
     if heavy {
-        if session.identities.has_gap(){
+        if st.run.as_ref().unwrap().identities.has_gap(){
         // Identity continuity across the gap is unproven. Preserve raw player
         // takeovers as fail-closed quarantines instead of deleting them: the
         // new ActorId may not be granted old authority/commands, but the AI is
@@ -1966,6 +2193,9 @@ pub(super) fn tick(st: &mut State, now: u64) {
         st.session=st.session.saturating_add(1);
         st.epoch=st.epoch.saturating_add(1);
         let Some(session)=st.run.as_mut()else{return;};
+        // Consume this hard gap once; withheld identities stay withheld until
+        // re-observed, so a budget-deferred survey cannot re-bump the session.
+        let _ = session.identities.consume_gap();
         let flags=(session.runtime.transport_events_enabled(),session.runtime.spy_events_enabled(),session.runtime.ability_events_enabled(),session.runtime.engineer_repair_events_enabled());
         let pending=session.runtime.suspend_production();
         let organization=session.runtime.suspend_organization();
@@ -1980,7 +2210,6 @@ pub(super) fn tick(st: &mut State, now: u64) {
         session.runtime.set_engineer_repair_events(flags.3);
         // Gap remains marked until a complete observation replaces identities.
         }
-        st.run.as_mut().unwrap().next = now.saturating_add(15);
     }
     // KNOW-09: read the current complete RulesDigest before any rule-derived
     // projection/cache is consulted; a changed digest invalidates every
@@ -1993,6 +2222,7 @@ pub(super) fn tick(st: &mut State, now: u64) {
     let rules_complete = matches!(rules_read, Some(Ok(true)));
     let rules_digest = if rules_complete { crate::adapter_facts::rules_digest().ok() } else { None };
     let rules_complete = rules_complete && rules_digest.is_some();
+    let mut rules_changed = false;
     if let Some(d) = rules_digest {
         let changed = RULES_DIGEST.with(|c| {
             let mut c = c.borrow_mut();
@@ -2000,7 +2230,7 @@ pub(super) fn tick(st: &mut State, now: u64) {
             *c = Some(d);
             changed
         });
-        if changed { invalidate(); }
+        if changed { invalidate(); rules_changed = true; }
     } else {
         let was_ready = RULES_DIGEST.with(|c| c.borrow_mut().take().is_some());
         if was_ready || rules_supported { invalidate(); }
@@ -2011,6 +2241,16 @@ pub(super) fn tick(st: &mut State, now: u64) {
                 "skylyn rules version unavailable; conservative legacy rules path"
             });
         }
+    }
+    // IntentBridge: O(1) session/epoch/rule barrier and bounded expiry every
+    // callback (including off-phase); staged intents survive across frames.
+    {
+        let stamp = run_intent_stamp(st);
+        let intents = ensure_run_intents(st);
+        let _ = intents.observe_context(stamp);
+        if rules_changed { let _ = intents.invalidate_all(); }
+        let _ = intents.expire_due(now, 32);
+        let _ = intents.cleanup_invalid(32);
     }
     // Off-phase callbacks ONLY: advance at most 2 projection rows when the
     // callback still leaves the advance reserve plus headroom untouched.
@@ -2034,13 +2274,30 @@ pub(super) fn tick(st: &mut State, now: u64) {
                 rule_digest: rules_digest.unwrap_or(0),
             };
             let _ = session.projection.observe_context(ctx);
+            let mut authority_after_apply: Vec<i64> = Vec::new();
+            if !session.pending_own_feed.is_empty()
+                && session.projection.coverage().own_pending_rows == 0
+                && !session.projection.own_page_pending()
+            {
+                let pending = std::mem::take(&mut session.pending_own_feed);
+                if session.projection.queue_own_natives(now, false, pending.clone()).is_ok() {
+                    authority_after_apply = pending.into_iter().map(|(native, _)| native).collect();
+                }
+            }
             let _ = session.projection.apply_slice(2, now);
+            for native in authority_after_apply {
+                if session.projection.own_key_for_native(native).is_some() {
+                    let _ = session.projection.mark_authority_native(
+                        projection_sync::EntityScope::Own, native, now,
+                    );
+                }
+            }
         }
         return;
     }
     let mut identities = st.run.as_ref().unwrap().identities.clone();
     let fuel_before = client::budget_left();
-    let Some(mut f) = survey(st, me, now, &mut identities) else {
+    let Some((mut f, fresh_own_rows)) = survey(st, me, now, &mut identities) else {
         let deferred_census = OWN_CENSUS_DEFERRED.with(|c| c.replace(false));
         let session = st.run.as_mut().unwrap();
         session.skipped_snapshots += 1;
@@ -2050,6 +2307,12 @@ pub(super) fn tick(st: &mut State, now: u64) {
                 client::log("skylyn incomplete survey");
             }
         }
+        // Close this Strategy slice so a budget-deferred survey retries on the
+        // next staggered period, not every frame via Drop's Backpressure retry.
+        let _ = frame_scheduler::host_finish_slice(
+            skylyn::core::budget::StepResult::Done, 0,
+            fuel_before.saturating_sub(client::budget_left()).max(0) as u64,
+        );
         return;
     };
     {
@@ -2057,14 +2320,29 @@ pub(super) fn tick(st: &mut State, now: u64) {
         // once a complete own census has identified the live ActorIds.
         // Include native-limbo owned actors so a player's exact takeover
         // is not dropped merely because the unit is a passenger/in transit.
-        let live = identities.actors();
-        st.holds.retain_live(HandId(me.0), &live);
+        // During a partial rotation, withheld/unrefreshed actors must not be
+        // treated as absent; only prune holds against a complete cycle.
+        if !identities.has_withheld() {
+            let live = identities.actors();
+            st.holds.retain_live(HandId(me.0), &live);
+        }
     }
+    // Defer Persistent ProjectionStore feed work to an off-phase callback so
+    // the heavy survey+advance frame keeps its full W15 commit reserve.
+    st.run.as_mut().unwrap().pending_own_feed = fresh_own_rows;
     st.run.as_ref().unwrap().runtime.guard_production_snapshot(&mut f);
     if current_grant(me,st.delegation).is_none(){
-        st.cancel();return;
+        st.cancel();
+        let _ = frame_scheduler::host_finish_slice(
+            skylyn::core::budget::StepResult::Cancelled, 0,
+            fuel_before.saturating_sub(client::budget_left()).max(0) as u64,
+        );
+        return;
     }
-    if AUTONOMOUS && client::budget_left() < 225_000 {
+    // A projected legal front is kept whenever the callback can still review
+    // and commit; Runtime's autonomous front respond gate and W15 commit
+    // reserves reject unsafe starts. Only an actually starved writer clears it.
+    if AUTONOMOUS && client::budget_left() < 155_000 {
         f.front = None;
     }
     if AUTONOMOUS && client::budget_left() < 155_000 {
@@ -2074,6 +2352,10 @@ pub(super) fn tick(st: &mut State, now: u64) {
             client::log(&format!("skylyn budget-starved tick={now} left={} skipped={}", client::budget_left(), session.skipped_snapshots));
         }
         session.identities=identities; // census succeeded; no writer ran
+        let _ = frame_scheduler::host_finish_slice(
+            skylyn::core::budget::StepResult::Done, 0,
+            fuel_before.saturating_sub(client::budget_left()).max(0) as u64,
+        );
         return;
     }
     // These are autonomous-only planners; non-autonomous Copilot/manual views
@@ -2190,15 +2472,17 @@ pub(super) fn tick(st: &mut State, now: u64) {
         runtime.bind_actor_authority(authority, now);
         runtime.observe_rule_status(now, rules_digest, rules_complete, rules_supported);
     }
-    let session = st.run.as_mut().unwrap();
-    // Reserve-aware optional intel: only run when its measured cost fits
-    // above the advance reserve, so a tight callback does not defer advance.
-    if intel::due(now) && client::budget_left() >= ADVANCE_RESERVE + 60_000 {
-        if let Some(input) = intel::project(me, &f) {
-            let coverage = input.coverage;
-            if coverage.cells_complete && coverage.sources_complete && !coverage.budget_limited && coverage.fresh_sight {
-                let hostile = input.hostile_sources();
-                session.runtime.observe_intel(now, input.extent, &input.witness, &input.own, &hostile);
+    {
+        let session = st.run.as_mut().unwrap();
+        // Reserve-aware optional intel: only run when its measured cost fits
+        // above the advance reserve, so a tight callback does not defer advance.
+        if intel::due(now) && client::budget_left() >= ADVANCE_RESERVE + 60_000 {
+            if let Some(input) = intel::project(me, &f) {
+                let coverage = input.coverage;
+                if coverage.cells_complete && coverage.sources_complete && !coverage.budget_limited && coverage.fresh_sight {
+                    let hostile = input.hostile_sources();
+                    session.runtime.observe_intel(now, input.extent, &input.witness, &input.own, &hostile);
+                }
             }
         }
     }
@@ -2216,11 +2500,116 @@ pub(super) fn tick(st: &mut State, now: u64) {
             client::log(&format!("skylyn advance-deferred tick={now} left={t_pre_advance}"));
         }
         session.identities = identities;
+        let _ = frame_scheduler::host_finish_slice(
+            skylyn::core::budget::StepResult::Done, 0,
+            fuel_before.saturating_sub(client::budget_left()).max(0) as u64,
+        );
         return;
     }
+    // P0-D bridge: drain <=100 staged logical intents with fresh authority/facts;
+    // only these may pass the W15 gate during this frame's advance.
+    let staged_intents = drain_run_intents(st, &identities, &protected, now, client::budget_left());
+    let State { run, run_intents, .. } = st;
+    let session = run.as_mut().unwrap();
     session.runtime.set_fuel_probe(Some(Box::new(|_stage| i64::from(client::budget_left()))));
     let expansion_sample=AUTONOMOUS&&(f.aux_production.expansion_recruit.is_some()||f.aux_production.expansion.is_some());
+    let gate_state = std::rc::Rc::new(std::cell::RefCell::new(RunIntentGate {
+        staged: staged_intents.clone(),
+        admitted: vec![false; staged_intents.len()],
+        admitted_actors: BTreeSet::new(),
+        deferred: Vec::new(),
+    }));
+    {
+        let gate = gate_state.clone();
+        session.runtime.set_admission_gate(Some(Box::new(
+            move |proposal: &skylyn::core::Proposal<skylyn::ra2::runtime::Order>| {
+                let mut state = gate.borrow_mut();
+                if let Some(index) = state.staged.iter().position(|item|
+                    intent_bridge::proposal_matches_staged(proposal, item))
+                {
+                    if state.admitted[index] { return false; }
+                    if !state.admitted_actors.insert(proposal.actor) {
+                        state.deferred.push(proposal.clone());
+                        return false;
+                    }
+                    state.admitted[index] = true;
+                    return true;
+                }
+                state.deferred.push(proposal.clone());
+                false
+            })));
+    }
     let result = session.runtime.advance(&f, &mut writer);
+    session.runtime.set_admission_gate(None);
+    // Record real Host acceptance ONLY from the existing Gateway attempt
+    // token/ticket; queued != submitted; un-admitted proposals return to queue.
+    {
+        let mut gate = gate_state.borrow_mut();
+        let intents = run_intents.as_mut().expect("run intents bridge");
+        for proposal in gate.deferred.drain(..) {
+            let request = intent_bridge::StageIntent::from_any_proposal(&proposal, now, STAGED_INTENT_TTL);
+            let _ = intents.stage_intent(request, now);
+        }
+        let admitted = std::mem::take(&mut gate.admitted);
+        let staged = std::mem::take(&mut gate.staged);
+        for (index, item) in staged.iter().enumerate() {
+            if intents.stage(item.intent_id) != Some(IntentStage::AwaitingFinal) { continue; }
+            let outcome = if !admitted.get(index).copied().unwrap_or(false) {
+                intent_bridge::FinalSubmitResult::Deferred {
+                    reason: PendingReason::DeferredByPolicy,
+                    retry_at: Some(now.saturating_add(1)),
+                }
+            } else {
+                let attempt = session.runtime.last_native_attempt(item.actor)
+                    .filter(|a| a.action == item.order
+                        && (item.task == skylyn::core::TaskId(0)
+                            || (a.task == item.task
+                                && (item.task_revision == 0 || a.revision == item.task_revision))));
+                match attempt {
+                    Some(token) if token.submitted && token.tick == now => {
+                        intent_bridge::FinalSubmitResult::Accepted(intent_bridge::HostAcceptance {
+                            actor: item.actor,
+                            task: token.task,
+                            task_revision: token.revision,
+                            attempt_id: token.attempt_id,
+                            tick: token.tick,
+                            ticket: token.ticket,
+                            accepted_units: 1,
+                        })
+                    }
+                    Some(token) if !token.submitted && token.tick == now => {
+                        intent_bridge::FinalSubmitResult::HostRejected { retry_at: None }
+                    }
+                    Some(_) => intent_bridge::FinalSubmitResult::Deferred {
+                        reason: PendingReason::FinalBackpressure,
+                        retry_at: Some(now.saturating_add(30)),
+                    },
+                    None => intent_bridge::FinalSubmitResult::Deferred {
+                        reason: PendingReason::FinalBackpressure,
+                        retry_at: Some(now.saturating_add(1)),
+                    },
+                }
+            };
+            if !matches!(outcome, intent_bridge::FinalSubmitResult::Accepted(_))
+                && AUTONOMOUS && now % 300 < 15
+            {
+                client::log(&format!("skylyn intent deferred/rejected action={:?} task={:?} rev={} outcome={:?}",
+                    item.order, item.task, item.task_revision, outcome));
+            }
+            let finalized = intents.finalize_drained(item, outcome, now);
+            if finalized.is_err() && AUTONOMOUS && now % 300 < 15 {
+                client::log(&format!("skylyn intent finalize error={:?} action={:?}", finalized, item.order));
+            }
+        }
+        if AUTONOMOUS && now % 300 < 15 {
+            let m = intents.metrics();
+            client::log(&format!(
+                "skylyn intents depth={} enq={} staged={} accepted={} refused={} back={} conflict={} rejected={} invalid={} deferred={} ready={} drained={}",
+                m.depth, m.intents_enqueued, m.staged, m.submitted, m.refused, m.backpressure,
+                m.conflict, m.rejected, m.invalidated, m.validation_deferred, m.validation_ready, m.drained
+            ));
+        }
+    }
     if AUTONOMOUS&&client::budget_left()>=MIN_BUDGET{
         for outcome in session.runtime.ability_outcomes().iter().filter(|o|o.at==now){
             client::log(&format!("skylyn ability-witness sent={} activation={} observed={} kind={:?} center={} effect={:?}",
@@ -2244,6 +2633,11 @@ pub(super) fn tick(st: &mut State, now: u64) {
             f.aux_production.expansion_recruit.is_some(),f.aux_production.expansion.is_some(),review_fuel,client::budget_left()));
     }
     session.identities = identities;
+    let _ = frame_scheduler::host_finish_slice(
+        skylyn::core::budget::StepResult::Done,
+        0,
+        fuel_before.saturating_sub(client::budget_left()).max(0) as u64,
+    );
     match result {
         Report::Complete => {
             st.cancel();

@@ -275,6 +275,162 @@ impl Coverage {
     }
 }
 
+/// Lifecycle phase of one scan scope (own roster or visible contacts). A scan
+/// can span many callbacks/pages; only a complete-intent scan that reached its
+/// validated final page without a continuity/inbox gap becomes Complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanPhase { Idle, Active, Complete, Partial, Truncated, Gap }
+impl ScanPhase {
+    pub const fn is_active(self) -> bool { matches!(self, Self::Active) }
+    pub const fn is_complete(self) -> bool { matches!(self, Self::Complete) }
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Partial | Self::Truncated | Self::Gap)
+    }
+}
+
+/// Immutable per-scan progress record: scope, viewer/seat, session and
+/// projection generation, pagination cursor, pages/rows seen, started and last
+/// progress ticks, phase and whether this scan intended a complete result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedProgress {
+    pub scope: ScanScope,
+    pub viewer: i64,
+    pub session: u64,
+    pub generation: u64,
+    pub cursor: u64,
+    pub pages: u32,
+    pub rows_seen: u64,
+    pub started_at: Tick,
+    pub last_progress_at: Tick,
+    pub phase: ScanPhase,
+    pub complete_requested: bool,
+}
+impl FeedProgress {
+    pub fn idle(scope: ScanScope, context: ProjectionContext, generation: u64) -> Self {
+        Self { scope, viewer: context.seat, session: context.session, generation,
+            cursor: 0, pages: 0, rows_seen: 0, started_at: 0, last_progress_at: 0,
+            phase: ScanPhase::Idle, complete_requested: false }
+    }
+    pub const fn is_complete(self) -> bool { matches!(self.phase, ScanPhase::Complete) }
+    pub const fn is_active(self) -> bool { matches!(self.phase, ScanPhase::Active) }
+}
+
+/// Action authority class. Local independent actions only need fresh facts for
+/// the single acting/target entity and stay available while coverage is partial
+/// or an inbox gap is being reconciled; shared-resource spending and roster
+/// mutations require a complete current own scan and no continuity/inbox gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionClass { LocalIndependent, SharedResource, RosterMutation }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityVerdict {
+    Allowed, DeniedCoverage, DeniedGap, DeniedHidden, DeniedStale,
+    DeniedDead, DeniedMissing, DeniedQuarantined,
+}
+impl AuthorityVerdict {
+    pub const fn is_allowed(self) -> bool { matches!(self, Self::Allowed) }
+}
+
+/// Compact copy of one row for scoped strategy/tactical views. Views never
+/// clone the whole store; callers read only the bounded fields they need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntityView {
+    pub key: EntityKey,
+    pub ty: i64,
+    pub owner: i64,
+    pub cell: i64,
+    pub sector: i64,
+    pub role: u16,
+    pub group: u32,
+    pub region: u32,
+    pub flags: u32,
+    pub visibility: Visibility,
+    pub observed_at: Tick,
+    pub last_seen: Tick,
+    pub owner_revision: u64,
+    pub version: u64,
+    pub context_generation: u64,
+    pub dirty: DirtyMask,
+    pub identity: FactStamp,
+    pub authority: FactStamp,
+    pub kinematics: FactStamp,
+    pub combat: FactStamp,
+    pub health: FactStamp,
+    pub production: FactStamp,
+    pub hazard: FactStamp,
+}
+impl EntityView {
+    pub fn of(row: &EntityRow) -> Self {
+        Self { key: row.key, ty: row.ty, owner: row.owner, cell: row.cell,
+            sector: row.sector, role: row.role, group: row.group, region: row.region,
+            flags: row.flags, visibility: row.visibility, observed_at: row.observed_at,
+            last_seen: row.last_seen, owner_revision: row.owner_revision,
+            version: row.version, context_generation: row.context_generation,
+            dirty: row.dirty, identity: row.fact(FactGroup::Identity),
+            authority: row.fact(FactGroup::Authority),
+            kinematics: row.fact(FactGroup::Kinematics),
+            combat: row.fact(FactGroup::Combat), health: row.fact(FactGroup::Health),
+            production: row.fact(FactGroup::Production), hazard: row.fact(FactGroup::Hazard) }
+    }
+    pub fn fact(&self, group: FactGroup) -> FactStamp {
+        match group {
+            FactGroup::Identity => self.identity, FactGroup::Authority => self.authority,
+            FactGroup::Kinematics => self.kinematics, FactGroup::Combat => self.combat,
+            FactGroup::Health => self.health, FactGroup::Production => self.production,
+            FactGroup::Hazard => self.hazard,
+        }
+    }
+    /// OwnLive rows and currently Visible contacts are actionable; Hidden
+    /// (last-known) contacts and Gone rows never are.
+    pub const fn is_actionable_visible(&self) -> bool {
+        match self.key.scope {
+            EntityScope::Own => matches!(self.visibility, Visibility::OwnLive),
+            EntityScope::Contact => matches!(self.visibility, Visibility::Visible),
+        }
+    }
+}
+
+/// Bounded scoped-view query. Default contact queries return only currently
+/// Visible contacts; last-known/fogged rows require the explicit
+/// `ViewFilter::last_known()` query and stay non-actionable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewFilter {
+    pub scope: Option<EntityScope>,
+    pub visibility: Option<Visibility>,
+    pub ty: Option<i64>,
+    pub role: Option<u16>,
+    pub group: Option<u32>,
+    pub region: Option<u32>,
+    pub sector: Option<i64>,
+    pub flag: Option<u32>,
+    pub dirty_only: bool,
+    pub limit: usize,
+}
+impl Default for ViewFilter {
+    fn default() -> Self {
+        Self { scope: None, visibility: None, ty: None, role: None, group: None,
+            region: None, sector: None, flag: None, dirty_only: false, limit: 256 }
+    }
+}
+impl ViewFilter {
+    pub fn own() -> Self { Self { scope: Some(EntityScope::Own), visibility: Some(Visibility::OwnLive), ..Default::default() } }
+    pub fn visible() -> Self { Self { scope: Some(EntityScope::Contact), visibility: Some(Visibility::Visible), ..Default::default() } }
+    pub fn last_known() -> Self { Self { scope: Some(EntityScope::Contact), visibility: Some(Visibility::Hidden), ..Default::default() } }
+    pub fn scope(mut self, scope: EntityScope) -> Self { self.scope = Some(scope); self }
+    pub fn visibility(mut self, visibility: Visibility) -> Self { self.visibility = Some(visibility); self }
+    pub fn ty(mut self, ty: i64) -> Self { self.ty = Some(ty); self }
+    pub fn role(mut self, role: u16) -> Self { self.role = Some(role); self }
+    pub fn group(mut self, group: u32) -> Self { self.group = Some(group); self }
+    pub fn region(mut self, region: u32) -> Self { self.region = Some(region); self }
+    pub fn sector(mut self, sector: i64) -> Self { self.sector = Some(sector); self }
+    pub fn flag(mut self, flag: u32) -> Self { self.flag = Some(flag); self }
+    pub fn dirty_only(mut self, dirty_only: bool) -> Self { self.dirty_only = dirty_only; self }
+    pub fn limit(mut self, limit: usize) -> Self { self.limit = limit; self }
+}
+
+/// Visible hostile-contact density per sector (hidden/LastKnown rows excluded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectorHotspot { pub sector: i64, pub visible_contacts: usize }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeInfo { pub class: u16, pub is_building: bool, pub power: i32, pub flags: u32 }
 #[derive(Clone, Debug, Default)]
@@ -432,12 +588,12 @@ impl DensePool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowIndex {
-    role: u16, group: u32, region: u32, sector: i64, flags: u32,
+    ty: i64, role: u16, group: u32, region: u32, sector: i64, flags: u32,
     visibility: Visibility, dirty: DirtyMask,
 }
 impl RowIndex {
     fn of(row: &EntityRow) -> Self {
-        Self { role: row.role, group: row.group, region: row.region, sector: row.sector,
+        Self { ty: row.ty, role: row.role, group: row.group, region: row.region, sector: row.sector,
             flags: row.flags, visibility: row.visibility, dirty: row.dirty }
     }
 }
@@ -475,6 +631,7 @@ pub struct ProjectionStore {
     hidden_keys: BTreeSet<EntityKey>,
     dead_keys: BTreeSet<EntityKey>,
     by_role: BTreeMap<u16, BTreeSet<EntityKey>>,
+    by_type: BTreeMap<i64, BTreeSet<EntityKey>>,
     by_group: BTreeMap<u32, BTreeSet<EntityKey>>,
     by_region: BTreeMap<u32, BTreeSet<EntityKey>>,
     by_sector: BTreeMap<i64, BTreeSet<EntityKey>>,
@@ -483,6 +640,9 @@ pub struct ProjectionStore {
     dirty_normal: BTreeSet<EntityKey>,
     own_coverage: Coverage,
     visible_coverage: Coverage,
+    own_progress: FeedProgress,
+    visible_progress: FeedProgress,
+    inbox_gap: bool,
     rules: RulesCache,
     houses: HouseTable,
     stats: ProjectionStats,
@@ -494,6 +654,8 @@ impl ProjectionStore {
         let event_capacity = config.event_capacity;
         let house_capacity = config.house_capacity;
         let _ = event_capacity;
+        let own_progress = FeedProgress::idle(ScanScope::OwnRoster, context, 1);
+        let visible_progress = FeedProgress::idle(ScanScope::VisibleContacts, context, 1);
         Self {
             context, config, generation: 1, authority_barrier: 0, continuity_gap: false,
             next_incarnation: 1, own_identity: BTreeMap::new(),
@@ -501,9 +663,11 @@ impl ProjectionStore {
             own: DensePool::default(), contacts: DensePool::default(),
             visible_keys: BTreeSet::new(), hidden_keys: BTreeSet::new(), dead_keys: BTreeSet::new(),
             by_role: BTreeMap::new(), by_group: BTreeMap::new(), by_region: BTreeMap::new(),
+            by_type: BTreeMap::new(),
             by_sector: BTreeMap::new(), by_flag: BTreeMap::new(),
             dirty_high: BTreeSet::new(), dirty_normal: BTreeSet::new(),
             own_coverage: Coverage::Unavailable, visible_coverage: Coverage::Unavailable,
+            own_progress, visible_progress, inbox_gap: false,
             rules: RulesCache::default(), houses: HouseTable::new(house_capacity),
             stats: ProjectionStats::default(),
         }
@@ -562,6 +726,7 @@ impl ProjectionStore {
         // LastKnown/Gone contacts never enter active role/group/region/spatial/
         // flag/dirty indexes; they remain in the dense pool + hidden index only.
         if !Self::active_indexed(scope, visibility) { return; }
+        set_add(&mut self.by_type, idx.ty, key);
         set_add(&mut self.by_role, idx.role, key);
         set_add(&mut self.by_group, idx.group, key);
         set_add(&mut self.by_region, idx.region, key);
@@ -581,6 +746,7 @@ impl ProjectionStore {
             self.hidden_keys.remove(&key);
         }
         if !Self::active_indexed(scope, visibility) { return; }
+        set_remove(&mut self.by_type, idx.ty, key);
         set_remove(&mut self.by_role, idx.role, key);
         set_remove(&mut self.by_group, idx.group, key);
         set_remove(&mut self.by_region, idx.region, key);
@@ -620,6 +786,10 @@ impl ProjectionStore {
         let old_active = Self::active_indexed(scope, old.visibility);
         let new_active = Self::active_indexed(scope, new.visibility);
         if old_active && new_active {
+            if old.ty != new.ty {
+                set_remove(&mut self.by_type, old.ty, key);
+                set_add(&mut self.by_type, new.ty, key);
+            }
             if old.role != new.role {
                 set_remove(&mut self.by_role, old.role, key);
                 set_add(&mut self.by_role, new.role, key);
@@ -662,6 +832,7 @@ impl ProjectionStore {
             // Entering or leaving the active index surface (e.g. visible<->hidden
             // contacts): detach old, then attach new.
             if old_active {
+                set_remove(&mut self.by_type, old.ty, key);
                 set_remove(&mut self.by_role, old.role, key);
                 set_remove(&mut self.by_group, old.group, key);
                 set_remove(&mut self.by_region, old.region, key);
@@ -673,6 +844,7 @@ impl ProjectionStore {
                 self.dirty_normal.remove(&key);
             }
             if new_active {
+                set_add(&mut self.by_type, new.ty, key);
                 set_add(&mut self.by_role, new.role, key);
                 set_add(&mut self.by_group, new.group, key);
                 set_add(&mut self.by_region, new.region, key);
@@ -721,6 +893,9 @@ impl ProjectionStore {
     pub fn keys_by_role(&self, role: u16) -> impl Iterator<Item = EntityKey> + '_ {
         self.by_role.get(&role).into_iter().flatten().copied()
     }
+    pub fn keys_by_type(&self, ty: i64) -> impl Iterator<Item = EntityKey> + '_ {
+        self.by_type.get(&ty).into_iter().flatten().copied()
+    }
     pub fn keys_by_group(&self, group: u32) -> impl Iterator<Item = EntityKey> + '_ {
         self.by_group.get(&group).into_iter().flatten().copied()
     }
@@ -757,6 +932,7 @@ impl ProjectionStore {
             m.values().map(|s| s.len()).sum()
         };
         let index_entries = self.by_role.values().map(|s| s.len()).sum::<usize>()
+            + self.by_type.values().map(|s| s.len()).sum::<usize>()
             + self.by_group.values().map(|s| s.len()).sum::<usize>()
             + self.by_region.values().map(|s| s.len()).sum::<usize>()
             + self.by_sector.values().map(|s| s.len()).sum::<usize>()
@@ -917,6 +1093,12 @@ impl ProjectionStore {
         self.continuity_gap = false;
         self.last_own_complete = Some(tick);
         self.own_coverage = Coverage::Complete { at: tick, scope: ScanScope::OwnRoster };
+        self.own_progress = FeedProgress {
+            scope: ScanScope::OwnRoster, viewer: self.context.seat, session: self.context.session,
+            generation: self.generation, cursor: 0, pages: 1, rows_seen: rows.len() as u64,
+            started_at: tick, last_progress_at: tick, phase: ScanPhase::Complete,
+            complete_requested: true,
+        };
         self.stats.own_removed = self.stats.own_removed.saturating_add(report.removed as u64);
         self.stats.own_reincarnated = self.stats.own_reincarnated.saturating_add(report.reincarnated as u64);
         Ok(report)
@@ -956,9 +1138,14 @@ impl ProjectionStore {
         let mut report = OwnCensusReport { tick, ..OwnCensusReport::default() };
         for obs in rows {
             let existing = self.own.get_native(obs.native)
-                .map(|r| (r.key.id.incarnation, r.ty));
+                .map(|r| (r.key.id.incarnation, r.ty, r.context_generation));
+            let gap_continuation = self.continuity_gap
+                && self.own_identity.get(&obs.native).is_some_and(|&(inc, ty)| {
+                    Some(inc) == existing.map(|e| e.0) && ty == obs.ty
+                });
             let (inc, replace) = match existing {
-                Some((inc, ty)) if !self.continuity_gap && inc != 0 && ty == obs.ty => (inc, false),
+                Some((inc, ty, row_gen)) if inc != 0 && ty == obs.ty
+                    && ((!self.continuity_gap && row_gen == self.generation) || gap_continuation) => (inc, false),
                 Some(_) => (0u64, true),
                 None => (0u64, false),
             };
@@ -973,12 +1160,14 @@ impl ProjectionStore {
                 native: obs.native, incarnation });
             let (updated, inserted) = self.upsert_own_row(key, obs, tick)?;
             if updated { report.updated += 1; } else if inserted { report.inserted += 1; }
-            if !self.continuity_gap {
-                self.own_identity.insert(obs.native, (incarnation, obs.ty));
-            }
+            // During a continuity gap a fresh incarnation is allocated once and
+            // then remembered so later partial pages of the same scan keep the
+            // same ActorId instead of reincarnating it on every page.
+            self.own_identity.insert(obs.native, (incarnation, obs.ty));
         }
         self.own_coverage = Coverage::Partial { at: tick, cursor, generation,
             scope: ScanScope::OwnRoster };
+        self.note_scan_progress(ScanScope::OwnRoster, tick, tick, cursor, rows.len() as u64);
         Ok(report)
     }
 
@@ -1127,6 +1316,7 @@ impl ProjectionStore {
         self.note_tick(tick);
         self.visible_coverage = Coverage::Partial { at: tick, cursor, generation,
             scope: ScanScope::VisibleContacts };
+        self.note_scan_progress(ScanScope::VisibleContacts, tick, tick, cursor, rows.len() as u64);
         report.evicted_last_known = self.enforce_last_known_cap();
         Ok(report)
     }
@@ -1151,17 +1341,30 @@ impl ProjectionStore {
         report.evicted_last_known = self.enforce_last_known_cap();
         self.last_visible_complete = Some(tick);
         self.visible_coverage = Coverage::Complete { at: tick, scope: ScanScope::VisibleContacts };
+        self.visible_progress = FeedProgress {
+            scope: ScanScope::VisibleContacts, viewer: self.context.seat, session: self.context.session,
+            generation: self.generation, cursor: 0, pages: 1, rows_seen: rows.len() as u64,
+            started_at: tick, last_progress_at: tick, phase: ScanPhase::Complete,
+            complete_requested: true,
+        };
         Ok(report)
     }
     pub fn mark_visible_truncated(&mut self, tick: Tick, generation: u64, omitted: usize) {
         self.visible_coverage = Coverage::Truncated { at: tick, omitted, generation,
             scope: ScanScope::VisibleContacts };
+        self.visible_progress.phase = ScanPhase::Truncated;
+        self.visible_progress.complete_requested = false;
+        self.visible_progress.last_progress_at = tick;
+        self.visible_progress.generation = self.generation;
     }
 
     pub fn mark_continuity_gap(&mut self, tick: Tick) {
         self.continuity_gap = true;
         self.authority_barrier = self.authority_barrier.max(tick);
         self.own_coverage = Coverage::Unavailable;
+        self.own_progress.phase = ScanPhase::Gap;
+        self.own_progress.complete_requested = false;
+        self.own_progress.last_progress_at = tick.max(self.own_progress.last_progress_at);
     }
     pub fn mark_visibility_lost(&mut self, key: EntityKey, tick: Tick) -> bool {
         if key.scope != EntityScope::Contact { return false; }
@@ -1208,11 +1411,16 @@ impl ProjectionStore {
         if seat_changed {
             self.own_identity.clear();
             self.continuity_gap = true;
-            self.own_coverage = Coverage::Unavailable;
-            self.visible_coverage = Coverage::Unavailable;
-            self.last_own_complete = None;
-            self.last_visible_complete = None;
         }
+        // Any context change invalidates prior scan evidence/coverage: rows from
+        // the old generation are stale and require a fresh scan. Own identity is
+        // only quarantined on seat/match/session changes.
+        self.own_coverage = Coverage::Unavailable;
+        self.visible_coverage = Coverage::Unavailable;
+        self.last_own_complete = None;
+        self.last_visible_complete = None;
+        self.reset_progress_for(ScanScope::OwnRoster);
+        self.reset_progress_for(ScanScope::VisibleContacts);
         if rules_changed || seat_changed {
             self.rules.invalidate(self.context.rule_digest);
         }
@@ -1247,6 +1455,294 @@ impl ProjectionStore {
     }
     pub fn type_info(&self, ty: i64) -> Option<&TypeInfo> {
         (self.rules.digest == self.context.rule_digest).then(|| self.rules.get(ty)).flatten()
+    }
+
+    // -- scan progress, local authority and bounded scoped views ------------
+
+    pub fn own_progress(&self) -> FeedProgress { self.own_progress }
+    pub fn visible_progress(&self) -> FeedProgress { self.visible_progress }
+    pub fn progress(&self, scope: ScanScope) -> FeedProgress {
+        match scope { ScanScope::OwnRoster => self.own_progress, ScanScope::VisibleContacts => self.visible_progress }
+    }
+    pub fn is_inbox_gap(&self) -> bool { self.inbox_gap }
+    /// External event-inbox overflow/loss gap. While set, shared-resource and
+    /// roster-mutating actions are denied; local independent actions remain
+    /// available only for entities with fresh Current facts.
+    pub fn mark_inbox_gap(&mut self, gap: bool) -> bool {
+        let had = self.inbox_gap; self.inbox_gap = gap; had
+    }
+    pub fn begin_scan_progress(&mut self, scope: ScanScope, tick: Tick, complete_requested: bool) {
+        let mut p = FeedProgress::idle(scope, self.context, self.generation);
+        p.started_at = tick; p.last_progress_at = tick; p.phase = ScanPhase::Active;
+        p.complete_requested = complete_requested;
+        match scope {
+            ScanScope::OwnRoster => self.own_progress = p,
+            ScanScope::VisibleContacts => self.visible_progress = p,
+        }
+    }
+    fn note_scan_progress(&mut self, scope: ScanScope, tick: Tick, now: Tick, cursor: u64, rows_delta: u64) {
+        let context = self.context;
+        let generation = self.generation;
+        let p = match scope {
+            ScanScope::OwnRoster => &mut self.own_progress,
+            ScanScope::VisibleContacts => &mut self.visible_progress,
+        };
+        if p.phase != ScanPhase::Active || p.generation != generation
+            || p.viewer != context.seat || p.session != context.session
+        {
+            let complete_requested = p.complete_requested;
+            *p = FeedProgress::idle(scope, context, generation);
+            p.started_at = tick; p.phase = ScanPhase::Active;
+            p.complete_requested = complete_requested;
+        }
+        p.cursor = cursor;
+        p.rows_seen = p.rows_seen.saturating_add(rows_delta);
+        p.last_progress_at = now.max(tick).max(p.last_progress_at);
+    }
+    pub fn note_scan_page_done(&mut self, scope: ScanScope, now: Tick, cursor: u64) {
+        let p = match scope {
+            ScanScope::OwnRoster => &mut self.own_progress,
+            ScanScope::VisibleContacts => &mut self.visible_progress,
+        };
+        p.pages = p.pages.saturating_add(1);
+        p.cursor = cursor;
+        p.last_progress_at = now.max(p.last_progress_at);
+    }
+    pub fn finish_scan_progress(&mut self, scope: ScanScope, now: Tick, complete: bool) {
+        let p = match scope {
+            ScanScope::OwnRoster => &mut self.own_progress,
+            ScanScope::VisibleContacts => &mut self.visible_progress,
+        };
+        p.phase = if complete { ScanPhase::Complete } else { ScanPhase::Partial };
+        if complete { p.complete_requested = true; }
+        p.last_progress_at = now.max(p.last_progress_at);
+    }
+    /// Abort an unfinished scan without claiming progress (cancellation or
+    /// explicit reset). Completed/partial coverage from applied rows stays
+    /// Partial; a scan that never produced evidence returns to Idle.
+    pub fn cancel_scan_progress(&mut self, scope: ScanScope, now: Tick) {
+        let p = match scope {
+            ScanScope::OwnRoster => &mut self.own_progress,
+            ScanScope::VisibleContacts => &mut self.visible_progress,
+        };
+        if p.phase == ScanPhase::Active {
+            let progressed = p.rows_seen > 0 || p.pages > 0;
+            p.phase = if progressed { ScanPhase::Partial } else { ScanPhase::Idle };
+            p.complete_requested = false;
+            p.last_progress_at = now.max(p.last_progress_at);
+        }
+    }
+    fn reset_progress_for(&mut self, scope: ScanScope) {
+        let progress = FeedProgress::idle(scope, self.context, self.generation);
+        match scope {
+            ScanScope::OwnRoster => self.own_progress = progress,
+            ScanScope::VisibleContacts => self.visible_progress = progress,
+        }
+    }
+
+    /// Per-entity authority check for local independent work and strategic
+    /// visibility. Hidden/LastKnown contacts are never actionable; stale,
+    /// dead, missing, manually held or quarantined rows fail closed.
+    pub fn local_authority(&self, key: EntityKey, groups: &[FactGroup], now: Tick, max_age: Tick) -> AuthorityVerdict {
+        let Some(row) = self.row_ref(key) else {
+            return if self.is_dead(key) { AuthorityVerdict::DeniedDead } else { AuthorityVerdict::DeniedMissing };
+        };
+        match row.visibility {
+            Visibility::OwnLive if key.scope == EntityScope::Own => {}
+            Visibility::Visible if key.scope == EntityScope::Contact => {}
+            Visibility::Hidden => return AuthorityVerdict::DeniedHidden,
+            Visibility::Gone => return AuthorityVerdict::DeniedDead,
+            _ => return AuthorityVerdict::DeniedMissing,
+        }
+        match self.revalidate(key, groups, now, max_age) {
+            Revalidation::Current => AuthorityVerdict::Allowed,
+            Revalidation::LastKnownOnly { .. } => AuthorityVerdict::DeniedHidden,
+            Revalidation::Stale { .. } => AuthorityVerdict::DeniedStale,
+            Revalidation::Missing => AuthorityVerdict::DeniedMissing,
+            Revalidation::Dead => AuthorityVerdict::DeniedDead,
+            Revalidation::Quarantined => AuthorityVerdict::DeniedQuarantined,
+        }
+    }
+    /// True only when the current generation holds a complete own scan with no
+    /// continuity/inbox gap. Partial or stale-generation scans are not enough.
+    pub fn global_own_ready(&self) -> bool {
+        !self.continuity_gap && !self.inbox_gap
+            && self.own_progress.generation == self.generation
+            && self.own_progress.viewer == self.context.seat
+            && self.own_progress.session == self.context.session
+            && self.own_progress.phase == ScanPhase::Complete
+            && self.own_progress.complete_requested
+            && matches!(self.own_coverage, Coverage::Complete { scope: ScanScope::OwnRoster, .. })
+    }
+    pub fn global_visible_ready(&self) -> bool {
+        !self.inbox_gap
+            && self.visible_progress.generation == self.generation
+            && self.visible_progress.viewer == self.context.seat
+            && self.visible_progress.session == self.context.session
+            && self.visible_progress.phase == ScanPhase::Complete
+            && self.visible_progress.complete_requested
+            && matches!(self.visible_coverage, Coverage::Complete { scope: ScanScope::VisibleContacts, .. })
+    }
+    /// Authority gate by action class. LocalIndependent only needs fresh facts
+    /// for its single actor/target (so safe independent actions continue with
+    /// partial coverage); SharedResource and RosterMutation need complete own
+    /// coverage and no gap. Final Host admission stays authoritative.
+    pub fn authority_for(&self, class: ActionClass, key: Option<EntityKey>, now: Tick, max_age: Tick) -> AuthorityVerdict {
+        match class {
+            ActionClass::LocalIndependent => match key {
+                None => AuthorityVerdict::DeniedMissing,
+                Some(key) if key.scope == EntityScope::Own => {
+                    if self.continuity_gap { return AuthorityVerdict::DeniedQuarantined; }
+                    self.local_authority(key, &[FactGroup::Identity, FactGroup::Authority], now, max_age)
+                }
+                Some(key) => self.local_authority(key, &[FactGroup::Identity, FactGroup::Kinematics], now, max_age),
+            },
+            ActionClass::SharedResource | ActionClass::RosterMutation => {
+                if self.continuity_gap || self.inbox_gap { return AuthorityVerdict::DeniedGap; }
+                if !self.global_own_ready() { return AuthorityVerdict::DeniedCoverage; }
+                match key {
+                    None => AuthorityVerdict::Allowed,
+                    Some(key) => self.local_authority(key, &[FactGroup::Identity, FactGroup::Authority], now, max_age),
+                }
+            }
+        }
+    }
+
+    pub fn entity_view(&self, key: EntityKey) -> Option<EntityView> {
+        self.row_ref(key).map(EntityView::of)
+    }
+    /// Deduplicated bounded read of explicit keys (input order preserved);
+    /// stale-generation and missing keys are skipped, never defaulted.
+    pub fn views_by_keys(&self, keys: &[EntityKey], limit: usize) -> Vec<EntityView> {
+        let cap = if limit == 0 { 256 } else { limit.min(2048) };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for &key in keys {
+            if out.len() >= cap { break; }
+            if !seen.insert(key) { continue; }
+            if let Some(row) = self.row_ref(key) { out.push(EntityView::of(row)); }
+        }
+        out
+    }
+    fn view_accepts(row: &EntityRow, filter: &ViewFilter) -> bool {
+        if filter.scope.is_some_and(|scope| row.key.scope != scope) { return false; }
+        match filter.visibility {
+            Some(vis) => if row.visibility != vis { return false; },
+            None => if row.key.scope == EntityScope::Contact && row.visibility != Visibility::Visible {
+                return false;
+            },
+        }
+        if filter.ty.is_some_and(|ty| row.ty != ty) { return false; }
+        if filter.role.is_some_and(|role| row.role != role) { return false; }
+        if filter.group.is_some_and(|group| row.group != group) { return false; }
+        if filter.region.is_some_and(|region| row.region != region) { return false; }
+        if filter.sector.is_some_and(|sector| row.sector != sector) { return false; }
+        if filter.flag.is_some_and(|flag| row.flags & flag == 0) { return false; }
+        if filter.dirty_only && row.dirty.is_empty() { return false; }
+        true
+    }
+    fn view_collect<'a, I: Iterator<Item = EntityKey> + 'a>(&'a self, keys: I,
+        filter: &ViewFilter, cap: usize, out: &mut Vec<EntityView>) {
+        for key in keys {
+            if out.len() >= cap { break; }
+            if let Some(row) = self.row_ref(key) {
+                if Self::view_accepts(row, filter) { out.push(EntityView::of(row)); }
+            }
+        }
+    }
+    /// Bounded indexed scoped view. Active indexes (type/role/group/region/
+    /// sector/flag) contain own rows and currently Visible contacts only, so
+    /// fogged LastKnown contacts can never leak into default scoped queries.
+    pub fn views(&self, filter: &ViewFilter) -> Vec<EntityView> {
+        let cap = if filter.limit == 0 { 256 } else { filter.limit.min(2048) };
+        let mut out = Vec::new();
+        if filter.visibility == Some(Visibility::Hidden) {
+            self.view_collect(self.hidden_keys.iter().copied(), filter, cap, &mut out);
+            return out;
+        }
+        if let Some(ty) = filter.ty {
+            if let Some(keys) = self.by_type.get(&ty) {
+                self.view_collect(keys.iter().copied(), filter, cap, &mut out);
+            }
+            return out;
+        }
+        if let Some(role) = filter.role {
+            if let Some(keys) = self.by_role.get(&role) {
+                self.view_collect(keys.iter().copied(), filter, cap, &mut out);
+            }
+            return out;
+        }
+        if let Some(group) = filter.group {
+            if let Some(keys) = self.by_group.get(&group) {
+                self.view_collect(keys.iter().copied(), filter, cap, &mut out);
+            }
+            return out;
+        }
+        if let Some(region) = filter.region {
+            if let Some(keys) = self.by_region.get(&region) {
+                self.view_collect(keys.iter().copied(), filter, cap, &mut out);
+            }
+            return out;
+        }
+        if let Some(sector) = filter.sector {
+            if let Some(keys) = self.by_sector.get(&sector) {
+                self.view_collect(keys.iter().copied(), filter, cap, &mut out);
+            }
+            return out;
+        }
+        if let Some(flag) = filter.flag {
+            if let Some(keys) = self.by_flag.get(&flag) {
+                self.view_collect(keys.iter().copied(), filter, cap, &mut out);
+            }
+            return out;
+        }
+        match (filter.scope, filter.visibility) {
+            (Some(EntityScope::Contact), _) => {
+                self.view_collect(self.visible_keys.iter().copied(), filter, cap, &mut out);
+            }
+            (Some(EntityScope::Own), _) => {
+                self.view_collect(self.own.rows.iter().map(|r| r.key), filter, cap, &mut out);
+            }
+            _ => {
+                self.view_collect(self.own.rows.iter().map(|r| r.key), filter, cap, &mut out);
+                if out.len() < cap {
+                    self.view_collect(self.visible_keys.iter().copied(), filter, cap, &mut out);
+                }
+            }
+        }
+        out
+    }
+    pub fn own_views(&self, limit: usize) -> Vec<EntityView> {
+        self.views(&ViewFilter::own().limit(limit))
+    }
+    pub fn visible_views(&self, limit: usize) -> Vec<EntityView> {
+        self.views(&ViewFilter::visible().limit(limit))
+    }
+    /// Explicit strategic last-known/fogged view. Rows are returned with
+    /// Visibility::Hidden and are never actionable targets or native-order
+    /// eligible; callers must treat them as stale clues only.
+    pub fn last_known_views(&self, limit: usize) -> Vec<EntityView> {
+        self.views(&ViewFilter::last_known().limit(limit))
+    }
+    /// Bounded visible hostile-contact density per sector. Hidden contacts are
+    /// excluded by construction (they are not in the active spatial index).
+    pub fn visible_hotspots(&self, limit: usize) -> Vec<SectorHotspot> {
+        let cap = if limit == 0 { 16 } else { limit.min(256) };
+        let mut out = Vec::new();
+        for (&sector, keys) in &self.by_sector {
+            let mut count = 0usize;
+            for &key in keys {
+                if key.scope == EntityScope::Contact {
+                    if let Some(row) = self.row_ref(key) {
+                        if row.visibility == Visibility::Visible { count += 1; }
+                    }
+                }
+            }
+            if count > 0 { out.push(SectorHotspot { sector, visible_contacts: count }); }
+        }
+        out.sort_by(|a, b| b.visible_contacts.cmp(&a.visible_contacts).then(a.sector.cmp(&b.sector)));
+        out.truncate(cap);
+        out
     }
 
     /// Cheap pre-native-read generation/version/owner check.
@@ -1461,6 +1957,11 @@ impl ProjectionStore {
         self.continuity_gap = false;
         self.last_own_complete = Some(tick);
         self.own_coverage = Coverage::Complete { at: tick, scope: ScanScope::OwnRoster };
+        self.finish_scan_progress(ScanScope::OwnRoster, tick, true);
+        self.own_progress.pages = self.own_progress.pages.max(1);
+        self.own_progress.rows_seen = self.own_progress.rows_seen.max(seen.len() as u64);
+        self.own_progress.cursor = 0;
+        if self.own_progress.started_at == 0 { self.own_progress.started_at = tick; }
     }
     fn prepare_contact_complete_slice(&mut self, seen: &BTreeSet<i64>) -> Result<usize, ProjectionError> {
         let new_natives = seen.iter().filter(|n| !self.contacts.index.contains_key(n)).count();
@@ -1485,6 +1986,11 @@ impl ProjectionStore {
         report.evicted_last_known = self.enforce_last_known_cap();
         self.last_visible_complete = Some(tick);
         self.visible_coverage = Coverage::Complete { at: tick, scope: ScanScope::VisibleContacts };
+        self.finish_scan_progress(ScanScope::VisibleContacts, tick, true);
+        self.visible_progress.pages = self.visible_progress.pages.max(1);
+        self.visible_progress.rows_seen = self.visible_progress.rows_seen.max(seen.len() as u64);
+        self.visible_progress.cursor = 0;
+        if self.visible_progress.started_at == 0 { self.visible_progress.started_at = tick; }
         Ok(report)
     }
     fn note_own_partial_coverage(&mut self, tick: Tick, generation: u64, cursor: u64) {
@@ -1592,6 +2098,8 @@ impl ProjectionBatch {
             if self.own_head >= self.own_pending.len() && !self.own_complete {
                 store.note_tick(self.own_tick);
                 store.note_own_partial_coverage(self.own_tick, self.own_generation, self.own_chunks);
+                store.note_scan_page_done(ScanScope::OwnRoster, self.own_tick, self.own_chunks);
+                store.finish_scan_progress(ScanScope::OwnRoster, self.own_tick, false);
             }
             while used < budget && self.own_head < self.own_pending.len() {
                 let take = (budget - used).min(self.own_pending.len() - self.own_head);
@@ -1639,6 +2147,8 @@ impl ProjectionBatch {
             if self.contact_head >= self.contacts_pending.len() && !self.contact_complete {
                 store.note_tick(self.contact_tick);
                 store.note_visible_partial_coverage(self.contact_tick, self.contact_generation, self.contact_chunks);
+                store.note_scan_page_done(ScanScope::VisibleContacts, self.contact_tick, self.contact_chunks);
+                store.finish_scan_progress(ScanScope::VisibleContacts, self.contact_tick, false);
             }
             while used < budget && self.contact_head < self.contacts_pending.len() {
                 let take = (budget - used).min(self.contacts_pending.len() - self.contact_head);
@@ -1674,6 +2184,345 @@ impl ProjectionBatch {
         report.done = self.is_done();
         report.own_complete = self.own_queued && self.own_done && self.own_complete;
         report.contacts_complete = self.contacts_queued && self.contacts_done && self.contact_complete;
+        Ok(report)
+    }
+}
+
+/// Result of one bounded slice over paged scans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageReport {
+    pub examined: usize,
+    pub own_applied: usize,
+    pub contacts_applied: usize,
+    pub own_inserted: usize,
+    pub own_updated: usize,
+    pub own_removed: usize,
+    pub contacts_upserted: usize,
+    pub contacts_hidden: usize,
+    pub evicted_last_known: usize,
+    pub evicted_pool: usize,
+    pub page_done: bool,
+    pub own_page_done: bool,
+    pub contacts_page_done: bool,
+    pub scan_done: bool,
+    pub own_scan_done: bool,
+    pub contacts_scan_done: bool,
+    pub scan_complete: bool,
+    pub own_complete: bool,
+    pub contacts_complete: bool,
+}
+
+struct StreamState<T> {
+    scan_active: bool, complete: bool, tick: Tick, generation: u64,
+    pages: u32, rows_seen: u64,
+    pending: Vec<T>, head: usize, page_active: bool, page_started: bool,
+    page_final: bool, page_cursor: u64,
+    seen: BTreeSet<i64>,
+    removed: usize, total_inserted: usize, total_updated: usize,
+    total_upserted: usize, total_hidden: usize, total_retired: usize,
+    total_evicted_last_known: usize, total_evicted_pool: usize,
+}
+impl<T> StreamState<T> {
+    fn new() -> Self {
+        Self { scan_active: false, complete: false, tick: 0, generation: 0,
+            pages: 0, rows_seen: 0, pending: Vec::new(), head: 0, page_active: false,
+            page_started: false, page_final: false, page_cursor: 0, seen: BTreeSet::new(),
+            removed: 0, total_inserted: 0, total_updated: 0, total_upserted: 0,
+            total_hidden: 0, total_retired: 0, total_evicted_last_known: 0,
+            total_evicted_pool: 0 }
+    }
+    fn begin(&mut self, tick: Tick, generation: u64, complete: bool) -> Result<(), ProjectionError> {
+        if self.scan_active || self.page_active { return Err(ProjectionError::InvalidData); }
+        if complete && generation == 0 { return Err(ProjectionError::InvalidData); }
+        *self = Self::new();
+        self.scan_active = true; self.complete = complete;
+        self.tick = tick; self.generation = generation;
+        Ok(())
+    }
+    fn abort(&mut self) { *self = Self::new(); }
+    fn pending_rows(&self) -> usize {
+        if self.page_active { self.pending.len().saturating_sub(self.head) } else { 0 }
+    }
+}
+
+/// Multi-page incremental scan over legal own/visible pages. Unlike
+/// ProjectionBatch (one queued input), each page is queued and drained on its
+/// own while the scan stays active; up to one page is buffered per feed, so the
+/// guest never collects 20k rows in one callback. Complete-intent scans
+/// accumulate only seen native ids across pages and reconcile absence on the
+/// final page; non-final pages never remove rows or claim Complete.
+pub struct ScanBatch {
+    own: StreamState<OwnObservation>,
+    contacts: StreamState<ContactObservation>,
+}
+impl Default for ScanBatch { fn default() -> Self { Self::new() } }
+impl ScanBatch {
+    pub fn new() -> Self { Self { own: StreamState::new(), contacts: StreamState::new() } }
+    pub fn own_scan_active(&self) -> bool { self.own.scan_active }
+    pub fn contacts_scan_active(&self) -> bool { self.contacts.scan_active }
+    pub fn own_scan_complete_requested(&self) -> bool { self.own.scan_active && self.own.complete }
+    pub fn contacts_scan_complete_requested(&self) -> bool { self.contacts.scan_active && self.contacts.complete }
+    pub fn own_page_active(&self) -> bool { self.own.page_active }
+    pub fn contacts_page_active(&self) -> bool { self.contacts.page_active }
+    pub fn has_pending_pages(&self) -> bool { self.own.page_active || self.contacts.page_active }
+    pub fn remaining_rows(&self) -> usize {
+        self.own.pending_rows() + self.contacts.pending_rows()
+    }
+    pub fn begin_own_scan(&mut self, tick: Tick, generation: u64, complete: bool) -> Result<(), ProjectionError> {
+        self.own.begin(tick, generation, complete)
+    }
+    pub fn begin_contacts_scan(&mut self, tick: Tick, generation: u64, complete: bool) -> Result<(), ProjectionError> {
+        self.contacts.begin(tick, generation, complete)
+    }
+    pub fn abort_own_scan(&mut self) { self.own.abort(); }
+    pub fn abort_contacts_scan(&mut self) { self.contacts.abort(); }
+    pub fn abort_all(&mut self) { self.own.abort(); self.contacts.abort(); }
+    pub fn cancel_own_pending_rows(&self) -> usize { self.own.pending_rows() }
+    pub fn cancel_contact_pending_rows(&self) -> usize { self.contacts.pending_rows() }
+
+    fn queue_own_page_inner(&mut self, tick: Tick, generation: u64, cursor: u64,
+        rows: impl IntoIterator<Item = OwnObservation>, final_page: bool) -> Result<usize, ProjectionError> {
+        let s = &mut self.own;
+        if !s.scan_active || s.page_active { return Err(ProjectionError::InvalidData); }
+        if tick < s.tick || generation != s.generation { return Err(ProjectionError::InvalidData); }
+        s.tick = tick;
+        let mut seen = BTreeSet::new();
+        let mut pending = Vec::new();
+        for row in rows {
+            if row.native == 0 || row.ty == 0 || !seen.insert(row.native) {
+                return Err(ProjectionError::InvalidPage);
+            }
+            pending.push(row);
+        }
+        let total = pending.len();
+        if s.complete {
+            for native in seen { s.seen.insert(native); }
+        }
+        s.pending = pending; s.head = 0; s.page_active = true; s.page_started = false;
+        s.page_final = final_page; s.page_cursor = cursor;
+        Ok(total)
+    }
+    pub fn queue_own_page(&mut self, tick: Tick, generation: u64, cursor: u64,
+        rows: impl IntoIterator<Item = OwnObservation>, final_page: bool) -> Result<usize, ProjectionError> {
+        self.queue_own_page_inner(tick, generation, cursor, rows, final_page)
+    }
+    fn queue_contacts_page_inner(&mut self, tick: Tick, generation: u64, cursor: u64,
+        rows: impl IntoIterator<Item = ContactObservation>, final_page: bool) -> Result<usize, ProjectionError> {
+        let s = &mut self.contacts;
+        if !s.scan_active || s.page_active { return Err(ProjectionError::InvalidData); }
+        if tick < s.tick || generation != s.generation { return Err(ProjectionError::InvalidData); }
+        s.tick = tick;
+        let mut seen = BTreeSet::new();
+        let mut pending = Vec::new();
+        for row in rows {
+            if row.native == 0 || row.ty == 0 || row.owner == 0 || !seen.insert(row.native) {
+                return Err(ProjectionError::InvalidData);
+            }
+            pending.push(row);
+        }
+        let total = pending.len();
+        if s.complete {
+            for native in seen { s.seen.insert(native); }
+        }
+        s.pending = pending; s.head = 0; s.page_active = true; s.page_started = false;
+        s.page_final = final_page; s.page_cursor = cursor;
+        Ok(total)
+    }
+    pub fn queue_contacts_page(&mut self, tick: Tick, generation: u64, cursor: u64,
+        rows: impl IntoIterator<Item = ContactObservation>, final_page: bool) -> Result<usize, ProjectionError> {
+        self.queue_contacts_page_inner(tick, generation, cursor, rows, final_page)
+    }
+
+    fn apply_own_slice(&mut self, store: &mut ProjectionStore, cap: usize, now: Tick,
+        report: &mut PageReport) -> Result<usize, ProjectionError> {
+        let s = &mut self.own;
+        if !s.page_active { return Ok(0); }
+        if !s.scan_active { return Err(ProjectionError::InvalidData); }
+        let tick = s.tick;
+        let generation = s.generation;
+        let cursor = s.page_cursor;
+        if !s.page_started {
+            if generation != store.generation { return Err(ProjectionError::InvalidData); }
+            store.check_tick(tick)?;
+            if s.complete && store.last_own_complete.is_some_and(|t| tick <= t) {
+                return Err(ProjectionError::ClockChanged);
+            }
+            let new_count = s.pending.iter().filter(|r| !store.own.index.contains_key(&r.native)).count();
+            // On the final page of a complete census, rows absent from the
+            // accumulated seen set will be removed before finalization, so
+            // they free capacity for replacements in this page.
+            let retained = if s.complete && s.page_final {
+                store.own.rows.iter().filter(|r| s.seen.contains(&r.key.id.native)).count()
+            } else {
+                store.own.len()
+            };
+            if retained + new_count > store.config.own_capacity {
+                store.stats.capacity_rejections = store.stats.capacity_rejections.saturating_add(1);
+                return Err(ProjectionError::CapacityExceeded(CollectionKind::OwnRoster));
+            }
+            s.page_started = true;
+        }
+        let mut used = 0usize;
+        while used < cap && s.head < s.pending.len() {
+            let take = (cap - used).min(s.pending.len() - s.head);
+            let start = s.head;
+            let end = start + take;
+            let r = store.observe_own_prevalidated(tick, generation, cursor, &s.pending[start..end])?;
+            s.head = end;
+            s.total_inserted += r.inserted;
+            s.total_updated += r.updated;
+            used += take;
+            report.examined += take;
+            report.own_applied += take;
+        }
+        if used > 0 {
+            store.note_scan_progress(ScanScope::OwnRoster, tick, now, cursor, 0);
+        }
+        if s.head >= s.pending.len() && s.page_active {
+            s.page_active = false;
+            s.pages = s.pages.saturating_add(1);
+            s.rows_seen = s.rows_seen.saturating_add(s.pending.len() as u64);
+            let final_page = s.page_final;
+            s.pending.clear();
+            s.head = 0;
+            if final_page {
+                if s.complete {
+                    let removed = store.prepare_own_census_slice(&s.seen);
+                    s.removed += removed;
+                    store.note_scan_page_done(ScanScope::OwnRoster, now, cursor);
+                    store.finish_own_census_slice(tick, &s.seen);
+                    s.seen = BTreeSet::new();
+                    report.own_complete = true;
+                    report.scan_complete = true;
+                } else {
+                    store.note_tick(tick);
+                    store.note_own_partial_coverage(tick, generation, cursor);
+                    store.note_scan_page_done(ScanScope::OwnRoster, now, cursor);
+                    store.finish_scan_progress(ScanScope::OwnRoster, now, false);
+                }
+                report.own_removed = s.removed;
+                report.own_inserted = s.total_inserted;
+                report.own_updated = s.total_updated;
+                report.own_scan_done = true;
+                report.scan_done = true;
+                s.scan_active = false;
+            } else {
+                store.note_tick(tick);
+                store.note_own_partial_coverage(tick, generation, cursor);
+                store.note_scan_page_done(ScanScope::OwnRoster, now, cursor);
+            }
+            report.own_page_done = true;
+            report.page_done = true;
+        }
+        Ok(used)
+    }
+
+    fn apply_contacts_slice(&mut self, store: &mut ProjectionStore, cap: usize, now: Tick,
+        report: &mut PageReport) -> Result<usize, ProjectionError> {
+        let s = &mut self.contacts;
+        if !s.page_active { return Ok(0); }
+        if !s.scan_active { return Err(ProjectionError::InvalidData); }
+        let tick = s.tick;
+        let generation = s.generation;
+        let cursor = s.page_cursor;
+        if !s.page_started {
+            if generation != store.generation { return Err(ProjectionError::InvalidData); }
+            store.check_tick(tick)?;
+            if s.complete {
+                if store.last_visible_complete.is_some_and(|t| tick <= t) {
+                    return Err(ProjectionError::ClockChanged);
+                }
+                let new_natives = s.pending.iter().filter(|r| !store.contacts.index.contains_key(&r.native)).count();
+                let need_free = (store.contacts.len() + new_natives)
+                    .saturating_sub(store.config.contact_capacity);
+                if need_free > store.hidden_keys.len() {
+                    store.stats.capacity_rejections = store.stats.capacity_rejections.saturating_add(1);
+                    return Err(ProjectionError::CapacityExceeded(CollectionKind::ContactPool));
+                }
+            }
+            s.page_started = true;
+        }
+        let mut used = 0usize;
+        while used < cap && s.head < s.pending.len() {
+            let take = (cap - used).min(s.pending.len() - s.head);
+            let start = s.head;
+            let end = start + take;
+            let r = store.observe_visible_prevalidated(tick, generation, cursor, &s.pending[start..end])?;
+            s.head = end;
+            s.total_upserted += r.upserted;
+            s.total_retired += r.retired_keys;
+            used += take;
+            report.examined += take;
+            report.contacts_applied += take;
+        }
+        if used > 0 {
+            store.note_scan_progress(ScanScope::VisibleContacts, tick, now, cursor, 0);
+        }
+        if s.head >= s.pending.len() && s.page_active {
+            s.page_active = false;
+            s.pages = s.pages.saturating_add(1);
+            s.rows_seen = s.rows_seen.saturating_add(s.pending.len() as u64);
+            let final_page = s.page_final;
+            s.pending.clear();
+            s.head = 0;
+            if final_page {
+                if s.complete {
+                    let evicted = store.prepare_contact_complete_slice(&s.seen)?;
+                    s.total_evicted_pool += evicted;
+                    store.note_scan_page_done(ScanScope::VisibleContacts, now, cursor);
+                    let r = store.finish_visible_complete_slice(tick, generation, &s.seen)?;
+                    s.seen = BTreeSet::new();
+                    s.total_hidden += r.hidden;
+                    s.total_evicted_last_known += r.evicted_last_known;
+                    report.contacts_complete = true;
+                    report.scan_complete = true;
+                } else {
+                    store.note_tick(tick);
+                    store.note_visible_partial_coverage(tick, generation, cursor);
+                    store.note_scan_page_done(ScanScope::VisibleContacts, now, cursor);
+                    store.finish_scan_progress(ScanScope::VisibleContacts, now, false);
+                }
+                report.contacts_upserted = s.total_upserted;
+                report.contacts_hidden = s.total_hidden;
+                report.evicted_last_known = s.total_evicted_last_known;
+                report.evicted_pool = s.total_evicted_pool;
+                report.contacts_scan_done = true;
+                report.scan_done = true;
+                s.scan_active = false;
+            } else {
+                store.note_tick(tick);
+                store.note_visible_partial_coverage(tick, generation, cursor);
+                store.note_scan_page_done(ScanScope::VisibleContacts, now, cursor);
+            }
+            report.contacts_page_done = true;
+            report.page_done = true;
+        }
+        Ok(used)
+    }
+
+    /// Apply up to max_units rows across pending pages (fair split when both
+    /// feeds have a page). Never starts work when no page is pending.
+    pub fn apply_slice(&mut self, store: &mut ProjectionStore, max_units: usize, now: Tick)
+        -> Result<PageReport, ProjectionError> {
+        let budget = max_units.max(1);
+        let mut report = PageReport::default();
+        let own_pending = self.own.page_active;
+        let contacts_pending = self.contacts.page_active;
+        if !own_pending && !contacts_pending { return Ok(report); }
+        let (own_cap, contacts_cap) = match (own_pending, contacts_pending) {
+            (true, true) => { let o = budget.div_ceil(2); (o, budget - o) }
+            (true, false) => (budget, 0),
+            (false, true) => (0, budget),
+            (false, false) => (0, 0),
+        };
+        let mut used = 0usize;
+        if own_pending && own_cap > 0 {
+            used += self.apply_own_slice(store, own_cap, now, &mut report)?;
+        }
+        let contacts_budget = contacts_cap.min(budget.saturating_sub(used));
+        if contacts_pending && contacts_budget > 0 {
+            let _ = self.apply_contacts_slice(store, contacts_budget, now, &mut report)?;
+        }
         Ok(report)
     }
 }
@@ -1767,6 +2616,7 @@ pub struct EventInbox {
     seen_tickets: BTreeSet<(u64, u64)>,
     ticket_order: VecDeque<(u64, u64)>,
     overflow_hints: BTreeMap<(Option<EntityKey>, u16), InboxEvent>,
+    dropped_keys: BTreeSet<EntityKey>,
     last_tick: Option<Tick>,
     gap: bool,
     merged: u64,
@@ -1779,7 +2629,8 @@ impl EventInbox {
     pub fn new(session: u64, capacity: usize) -> Self {
         Self { session, capacity: capacity.max(1), next_seq: 1, events: BTreeMap::new(),
             seen_tickets: BTreeSet::new(), ticket_order: VecDeque::new(),
-            overflow_hints: BTreeMap::new(), last_tick: None, gap: false, merged: 0,
+            overflow_hints: BTreeMap::new(), dropped_keys: BTreeSet::new(),
+            last_tick: None, gap: false, merged: 0,
             overflow_dropped: 0, stale_session: 0, late_ignored: 0, duplicate_tickets: 0 }
     }
     pub fn session(&self) -> u64 { self.session }
@@ -1788,7 +2639,22 @@ impl EventInbox {
     pub fn is_empty(&self) -> bool { self.events.is_empty() }
     pub fn has_gap(&self) -> bool { self.gap }
     pub fn clear_gap_after_reconcile(&mut self) -> bool {
-        let had = self.gap; self.gap = false; had
+        let had = self.gap; self.gap = false; self.dropped_keys.clear(); had
+    }
+    /// Entity keys whose critical/hint event was dropped by overflow. Callers
+    /// isolate these actors and re-discover them before clearing the gap.
+    pub fn gap_keys(&self) -> impl Iterator<Item = EntityKey> + '_ {
+        self.dropped_keys.iter().copied()
+    }
+    fn note_dropped_key(&mut self, key: Option<EntityKey>) {
+        if let Some(key) = key {
+            self.dropped_keys.insert(key);
+            let cap = self.capacity.saturating_mul(4).max(16);
+            while self.dropped_keys.len() > cap {
+                let Some(old) = self.dropped_keys.iter().next().copied() else { break; };
+                self.dropped_keys.remove(&old);
+            }
+        }
     }
     pub fn overflow_dropped(&self) -> u64 { self.overflow_dropped }
     pub fn merged_hints(&self) -> u64 { self.merged }
@@ -1856,6 +2722,7 @@ impl EventInbox {
             if self.events.len() >= self.capacity {
                 if self.overflow_hints.len() >= self.capacity {
                     self.gap = true; self.overflow_dropped += 1;
+                    self.note_dropped_key(event.key);
                     return InboxPush::OverflowGap;
                 }
                 self.overflow_hints.insert(merge_key, event);
@@ -1865,6 +2732,7 @@ impl EventInbox {
         if self.events.len() >= self.capacity {
             self.gap = true;
             self.overflow_dropped += 1;
+            self.note_dropped_key(event.key);
             return InboxPush::OverflowGap;
         }
         let order = InboxOrder { priority_rank: 255u8.saturating_sub(event.priority),
@@ -2436,5 +3304,319 @@ mod tests {
             log
         }
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn streaming_own_scan_progress_56_100_101_200_and_tail_actor() {
+        for n in [56usize, 100, 101, 200] {
+            let mut s = ProjectionStore::new(ctx(), ProjectionConfig::default());
+            let rows: Vec<OwnObservation> = (1..=n as i64).map(|i| own_row(i, 100 + i % 5)).collect();
+            let mut batch = ScanBatch::new();
+            batch.begin_own_scan(10, s.generation(), true).unwrap();
+            let (page, slice) = (24usize, 2usize);
+            let mut idx = 0usize;
+            let mut frames = 0u64;
+            let mut applied = 0usize;
+            while idx < rows.len() {
+                let end = (idx + page).min(rows.len());
+                let final_page = end == rows.len();
+                let after = if final_page { 0 } else { rows[end - 1].native as u64 + 1 };
+                assert_eq!(batch.queue_own_page(10, s.generation(), after, rows[idx..end].to_vec(), final_page).unwrap(), end - idx);
+                loop {
+                    let now = 100 + frames;
+                    let r = batch.apply_slice(&mut s, slice, now).unwrap();
+                    assert!(r.examined <= slice);
+                    applied += r.own_applied;
+                    frames += 1;
+                    if r.own_page_done {
+                        let p = s.own_progress();
+                        assert_eq!(p.scope, ScanScope::OwnRoster);
+                        assert_eq!((p.viewer, p.session, p.generation), (7, 9, 1));
+                        assert_eq!(p.cursor, after);
+                        assert_eq!(p.pages as usize, idx / page + 1);
+                        assert_eq!(p.rows_seen as usize, end);
+                        assert_eq!(p.started_at, 10);
+                        assert_eq!(p.last_progress_at, now);
+                        if final_page {
+                            assert_eq!(p.phase, ScanPhase::Complete);
+                            assert!(p.complete_requested);
+                        } else {
+                            assert_eq!(p.phase, ScanPhase::Active);
+                            assert!(matches!(s.own_coverage(), Coverage::Partial { .. }));
+                        }
+                        break;
+                    }
+                    assert_eq!(s.own_progress().phase, ScanPhase::Active);
+                    assert!(frames < 2000);
+                }
+                idx = end;
+            }
+            assert_eq!(applied, n, "every row incl. tail actor applied across frames");
+            assert!(s.global_own_ready());
+            assert!(s.own_coverage().is_complete());
+            assert_eq!(s.own_len(), n);
+            let last = s.row_by_native(EntityScope::Own, n as i64).unwrap().key;
+            assert_eq!(s.revalidate(last, &[FactGroup::Identity, FactGroup::Kinematics], 10, 0), Revalidation::Current);
+            assert!(s.mark_fact(last, FactGroup::Authority, FactState::Current, 10));
+            assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(last), 10, 0), AuthorityVerdict::Allowed);
+            // Second complete scan split over two pages removes absent actor 1
+            // only on the final page and keeps the tail ActorId.
+            let keep: Vec<OwnObservation> = (2..=n as i64).map(|i| own_row(i, 100 + i % 5)).collect();
+            let mid = keep.len() / 2;
+            let mut b2 = ScanBatch::new();
+            b2.begin_own_scan(11, s.generation(), true).unwrap();
+            b2.queue_own_page(11, s.generation(), keep[mid - 1].native as u64 + 1, keep[..mid].to_vec(), false).unwrap();
+            while !b2.apply_slice(&mut s, slice, 500).unwrap().own_page_done {}
+            assert!(matches!(s.own_coverage(), Coverage::Partial { .. }));
+            assert_eq!(s.own_len(), n, "non-final page never removes absent own rows");
+            b2.queue_own_page(11, s.generation(), 0, keep[mid..].to_vec(), true).unwrap();
+            let mut lastr = PageReport::default();
+            while !lastr.own_page_done { lastr = b2.apply_slice(&mut s, slice, 501).unwrap(); }
+            assert!(lastr.own_complete && lastr.scan_done && lastr.own_removed == 1);
+            assert_eq!(s.own_len(), n - 1);
+            assert!(s.row_by_native(EntityScope::Own, 1).is_none());
+            assert_eq!(s.row_by_native(EntityScope::Own, n as i64).unwrap().key, last);
+            assert_eq!(s.own_progress().pages, 2);
+            assert!(s.own_progress().is_complete());
+        }
+    }
+
+    #[test]
+    fn partial_scan_authority_local_allowed_and_shared_or_roster_denied() {
+        let mut s = ProjectionStore::new(ctx(), ProjectionConfig::default());
+        let rows: Vec<OwnObservation> = (1..=56).map(|i| own_row(i, 100)).collect();
+        let mut b = ScanBatch::new();
+        b.begin_own_scan(1, s.generation(), false).unwrap();
+        b.queue_own_page(1, s.generation(), 57, rows, true).unwrap();
+        loop {
+            let r = b.apply_slice(&mut s, 20, 1).unwrap();
+            if r.own_page_done { assert!(!r.own_complete); break; }
+        }
+        assert!(matches!(s.own_coverage(), Coverage::Partial { .. }));
+        assert_eq!(s.own_progress().phase, ScanPhase::Partial);
+        assert!(!s.global_own_ready());
+        let key_tail = key_own(&s, 56);
+        let key_head = key_own(&s, 1);
+        // Fresh local own facts + Current authority allow a single-actor action.
+        assert!(s.mark_fact(key_tail, FactGroup::Authority, FactState::Current, 1));
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(key_tail), 1, 0), AuthorityVerdict::Allowed);
+        // Unmarked authority fails closed; partial never authorizes spending.
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(key_head), 1, 0), AuthorityVerdict::DeniedStale);
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 1, 0), AuthorityVerdict::DeniedCoverage);
+        assert_eq!(s.authority_for(ActionClass::RosterMutation, Some(key_tail), 1, 0), AuthorityVerdict::DeniedCoverage);
+        // Currently visible contact is locally actionable; fogged last-known is not.
+        s.observe_visible_complete(1, s.generation(), &[contact(500, 200, 3), contact(501, 200, 3)]).unwrap();
+        let c500 = key_contact(&s, 500);
+        let c501 = key_contact(&s, 501);
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(c500), 1, 0), AuthorityVerdict::Allowed);
+        s.mark_visibility_lost(c501, 1);
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(c501), 1, 0), AuthorityVerdict::DeniedHidden);
+        // Inbox gap denies shared/roster actions; unaffected fresh locals continue.
+        s.mark_inbox_gap(true);
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 1, 0), AuthorityVerdict::DeniedGap);
+        assert_eq!(s.authority_for(ActionClass::RosterMutation, Some(key_tail), 1, 0), AuthorityVerdict::DeniedGap);
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(key_tail), 1, 0), AuthorityVerdict::Allowed);
+        // Isolate the affected actor (dropped event): local action denied until rediscovered.
+        assert!(s.mark_fact(key_tail, FactGroup::Authority, FactState::Unknown, 1));
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(key_tail), 1, 0), AuthorityVerdict::DeniedStale);
+        s.mark_inbox_gap(false);
+        assert!(s.mark_fact(key_tail, FactGroup::Authority, FactState::Current, 1));
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 1, 0), AuthorityVerdict::DeniedCoverage);
+        // Complete streamed census unlocks shared resources and roster mutation.
+        let mut b2 = ScanBatch::new();
+        b2.begin_own_scan(2, s.generation(), true).unwrap();
+        b2.queue_own_page(2, s.generation(), 0, (1..=56).map(|i| own_row(i, 100)).collect::<Vec<_>>(), true).unwrap();
+        while !b2.apply_slice(&mut s, 20, 2).unwrap().own_page_done {}
+        assert!(s.global_own_ready());
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 2, 0), AuthorityVerdict::Allowed);
+        assert!(s.mark_fact(key_tail, FactGroup::Authority, FactState::Current, 2));
+        assert_eq!(s.authority_for(ActionClass::RosterMutation, Some(key_tail), 2, 0), AuthorityVerdict::Allowed);
+    }
+
+    #[test]
+    fn context_generation_resets_progress_and_quarantines_stale_scans() {
+        let mut s = ProjectionStore::new(ctx(), ProjectionConfig::default());
+        let mut b = ScanBatch::new();
+        b.begin_own_scan(5, s.generation(), true).unwrap();
+        b.queue_own_page(5, s.generation(), 0, (1..=40).map(|i| own_row(i, 100)).collect::<Vec<_>>(), true).unwrap();
+        while !b.apply_slice(&mut s, 10, 5).unwrap().own_page_done {}
+        let k40 = key_own(&s, 40);
+        assert!(s.mark_fact(k40, FactGroup::Authority, FactState::Current, 5));
+        assert!(s.global_own_ready());
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(k40), 5, 0), AuthorityVerdict::Allowed);
+        let gen1 = s.generation();
+        let rc = s.observe_context(ProjectionContext { rule_digest: 0x22, ..ctx() });
+        assert!(rc.changed && rc.rules_invalidated && !rc.seat_changed);
+        assert_eq!(s.generation(), gen1 + 1);
+        let p = s.own_progress();
+        assert_eq!((p.phase, p.generation, p.pages, p.viewer, p.rows_seen), (ScanPhase::Idle, gen1 + 1, 0, 7, 0));
+        assert!(s.own_coverage() == Coverage::Unavailable);
+        assert!(!s.global_own_ready());
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 5, 0), AuthorityVerdict::DeniedCoverage);
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(k40), 5, 0), AuthorityVerdict::DeniedMissing);
+        // A page queued under the old generation is rejected, never applied.
+        let mut stale = ScanBatch::new();
+        stale.begin_own_scan(6, gen1, true).unwrap();
+        stale.queue_own_page(6, gen1, 0, vec![own_row(1, 100)], true).unwrap();
+        assert_eq!(stale.apply_slice(&mut s, 5, 6), Err(ProjectionError::InvalidData));
+        assert_eq!(s.row_by_key(k40), None);
+        // Fresh generation complete census re-establishes global authority.
+        let mut fresh = ScanBatch::new();
+        fresh.begin_own_scan(6, s.generation(), true).unwrap();
+        fresh.queue_own_page(6, s.generation(), 0, (1..=40).map(|i| own_row(i, 100)).collect::<Vec<_>>(), true).unwrap();
+        while !fresh.apply_slice(&mut s, 10, 6).unwrap().own_page_done {}
+        assert!(s.global_own_ready());
+        assert_eq!(s.own_progress().generation, gen1 + 1);
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 6, 0), AuthorityVerdict::Allowed);
+        let k40b = key_own(&s, 40);
+        assert_eq!(s.local_authority(k40b, &[FactGroup::Identity, FactGroup::Kinematics], 6, 0), AuthorityVerdict::Allowed);
+        // Seat change quarantines own identity and resets viewer/progress.
+        let rc = s.observe_context(ProjectionContext { seat: 8, ..s.context() });
+        assert!(rc.changed && rc.seat_changed);
+        let p = s.own_progress();
+        assert_eq!((p.phase, p.viewer, p.session), (ScanPhase::Idle, 8, 9));
+        assert_eq!(p.generation, s.generation());
+        assert!(s.is_continuity_gap());
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(k40b), 6, 0), AuthorityVerdict::DeniedQuarantined);
+        // Partial pages while the seat-change gap is open allocate one fresh
+        // incarnation and keep it across pages/complete rescan.
+        let gen_seat = s.generation();
+        let mut gap_partial = ScanBatch::new();
+        gap_partial.begin_own_scan(7, gen_seat, false).unwrap();
+        gap_partial.queue_own_page(7, gen_seat, 2, vec![own_row(40, 100), own_row(41, 100)], false).unwrap();
+        while !gap_partial.apply_slice(&mut s, 1, 7).unwrap().own_page_done {}
+        let k40_first = s.row_by_native(EntityScope::Own, 40).unwrap().key;
+        assert_ne!(k40_first, k40b, "gap allocates fresh incarnation");
+        gap_partial.queue_own_page(7, gen_seat, 0, vec![own_row(40, 100), own_row(41, 100)], true).unwrap();
+        while !gap_partial.apply_slice(&mut s, 1, 7).unwrap().own_page_done {}
+        assert_eq!(s.row_by_native(EntityScope::Own, 40).unwrap().key, k40_first, "gap partial pages keep fresh ActorId");
+        assert!(s.is_continuity_gap() && !s.global_own_ready());
+        let mut seat = ScanBatch::new();
+        seat.begin_own_scan(8, s.generation(), true).unwrap();
+        seat.queue_own_page(8, s.generation(), 0, (1..=40).map(|i| own_row(i, 100)).collect::<Vec<_>>(), true).unwrap();
+        while !seat.apply_slice(&mut s, 10, 8).unwrap().own_page_done {}
+        assert!(!s.is_continuity_gap());
+        assert!(s.global_own_ready());
+        assert_eq!(s.own_progress().viewer, 8);
+        assert_eq!(key_own(&s, 40), k40_first, "seat change fresh incarnation survives partial gap pages");
+        assert_ne!(key_own(&s, 40), k40b);
+    }
+
+    #[test]
+    fn scoped_views_indexes_and_hotspots_never_leak_fogged_contacts() {
+        let mut s = ProjectionStore::new(ctx(), ProjectionConfig::default());
+        let own = vec![
+            OwnObservation { native: 1, ty: 300, cell: 16, role: 4, group: 9, region: 2, flags: FLAG_PRODUCER | FLAG_PROTECTED },
+            OwnObservation { native: 2, ty: 301, cell: 80, role: 5, group: 9, region: 3, flags: FLAG_IDLE },
+        ];
+        s.apply_own_census(1, &own).unwrap();
+        let contacts = vec![
+            ContactObservation { native: 500, ty: 400, owner: 2, incarnation: Some(1), cell: 24, role: 6, group: 0, region: 2, flags: FLAG_ACTIVE },
+            ContactObservation { native: 501, ty: 400, owner: 2, incarnation: Some(2), cell: 24, role: 6, group: 0, region: 2, flags: FLAG_ACTIVE },
+        ];
+        s.observe_visible_complete(1, s.generation(), &contacts).unwrap();
+        let k1 = key_own(&s, 1);
+        let k2 = key_own(&s, 2);
+        let k500 = key_contact(&s, 500);
+        let k501 = key_contact(&s, 501);
+        assert_eq!(s.keys_by_type(300).collect::<Vec<_>>(), vec![k1]);
+        assert_eq!(s.keys_by_type(400).collect::<Vec<_>>(), vec![k500, k501]);
+        s.mark_visibility_lost(k501, 2);
+        // Fogged contact leaves every active index and default scoped query.
+        assert!(!s.keys_by_type(400).any(|k| k == k501));
+        assert!(!s.keys_by_role(6).any(|k| k == k501));
+        assert!(!s.keys_in_sector(1).any(|k| k == k501));
+        let visible_ty = s.views(&ViewFilter::visible().ty(400));
+        assert_eq!(visible_ty.len(), 1);
+        assert_eq!(visible_ty[0].key, k500);
+        assert!(visible_ty[0].is_actionable_visible());
+        let all_visible = s.visible_views(64);
+        assert!(all_visible.iter().all(|v| v.key.scope == EntityScope::Contact && v.visibility == Visibility::Visible));
+        assert!(all_visible.iter().all(|v| v.key != k501));
+        let unfiltered = s.views(&ViewFilter::default().limit(64));
+        assert!(unfiltered.iter().all(|v| v.key != k501), "hidden must not leak into unfiltered views");
+        assert_eq!(s.visible_hotspots(8), vec![SectorHotspot { sector: 1, visible_contacts: 1 }]);
+        // Explicit last-known view is Hidden and non-actionable.
+        let lk = s.last_known_views(8);
+        assert_eq!(lk.len(), 1);
+        assert_eq!(lk[0].key, k501);
+        assert_eq!(lk[0].visibility, Visibility::Hidden);
+        assert!(!lk[0].is_actionable_visible());
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(k501), 2, 0), AuthorityVerdict::DeniedHidden);
+        // Own scoped views by flag/type/sector.
+        let prod = s.views(&ViewFilter::own().flag(FLAG_PRODUCER));
+        assert_eq!(prod.iter().map(|v| v.key).collect::<Vec<_>>(), vec![k1]);
+        let in_sector = s.views(&ViewFilter::own().sector(1));
+        assert_eq!(in_sector.iter().map(|v| v.key).collect::<Vec<_>>(), vec![k1]);
+        let by_type = s.views(&ViewFilter::own().ty(301));
+        assert_eq!(by_type.len(), 1);
+        assert_eq!(by_type[0].key, k2);
+        // get_many-style deduped read preserves order, skips stale/missing keys.
+        let missing = EntityKey::own(ActorId { session: 9, native: 999, incarnation: 1 });
+        let got = s.views_by_keys(&[k1, k1, k500, missing], 8);
+        assert_eq!(got.iter().map(|v| v.key).collect::<Vec<_>>(), vec![k1, k500]);
+    }
+
+    #[test]
+    fn inbox_overflow_records_gap_keys_and_gap_denies_shared_authority() {
+        let mut s = ProjectionStore::new(ctx(), ProjectionConfig::default());
+        s.apply_own_census(1, &[own_row(1, 100), own_row(2, 100)]).unwrap();
+        let k1 = key_own(&s, 1);
+        let k2 = key_own(&s, 2);
+        let mut inbox = EventInbox::new(9, 2);
+        assert_eq!(inbox.push(InboxEvent::new(2, 9, InboxEventKind::Death, Some(k1)), 10), InboxPush::Queued);
+        assert_eq!(inbox.push(InboxEvent::new(2, 9, InboxEventKind::ManualHold, Some(k2)), 10), InboxPush::Queued);
+        assert_eq!(inbox.push(InboxEvent::new(2, 9, InboxEventKind::Death, Some(k2)), 10), InboxPush::OverflowGap);
+        assert!(inbox.has_gap());
+        assert_eq!(inbox.gap_keys().collect::<Vec<_>>(), vec![k2]);
+        assert_eq!(inbox.drain_all(10).len(), 2);
+        s.mark_inbox_gap(inbox.has_gap());
+        assert!(!s.global_own_ready());
+        assert_eq!(s.authority_for(ActionClass::SharedResource, None, 2, 0), AuthorityVerdict::DeniedGap);
+        assert!(inbox.clear_gap_after_reconcile());
+        assert_eq!(inbox.gap_keys().count(), 0);
+        s.mark_inbox_gap(inbox.has_gap());
+        assert!(s.global_own_ready());
+    }
+
+    #[test]
+    fn streaming_contact_complete_scan_hides_absent_only_on_final_page() {
+        let mut s = ProjectionStore::new(ctx(), ProjectionConfig::default());
+        s.observe_visible_complete(1, 1, &[contact(100, 200, 2), contact(101, 200, 2)]).unwrap();
+        let generation = s.generation();
+        let mut b = ScanBatch::new();
+        b.begin_contacts_scan(2, generation, true).unwrap();
+        b.queue_contacts_page(2, generation, 101, vec![contact(100, 200, 2)], false).unwrap();
+        while !b.apply_slice(&mut s, 1, 2).unwrap().contacts_page_done {}
+        assert_eq!(s.visible_len(), 2, "non-final contact page never hides absent visible rows");
+        assert!(matches!(s.visible_coverage(), Coverage::Partial { .. }));
+        assert_eq!(s.visible_progress().phase, ScanPhase::Active);
+        b.queue_contacts_page(2, generation, 0, vec![contact(100, 200, 2), contact(102, 200, 2)], true).unwrap();
+        let mut r = PageReport::default();
+        while !r.contacts_page_done { r = b.apply_slice(&mut s, 1, 2).unwrap(); }
+        assert!(r.contacts_complete && r.scan_complete && r.contacts_hidden == 1);
+        assert!(s.visible_coverage().is_complete());
+        assert!(s.global_visible_ready());
+        assert_eq!(s.visible_len(), 2);
+        assert_eq!(s.hidden_len(), 1);
+        let k101 = s.row_by_native(EntityScope::Contact, 101).unwrap().key;
+        assert_eq!(s.visibility(k101), Some(Visibility::Hidden));
+        assert!(!s.is_dead(k101), "fog/hidden is never death");
+        assert_eq!(s.authority_for(ActionClass::LocalIndependent, Some(k101), 2, 0), AuthorityVerdict::DeniedHidden);
+        assert_eq!(s.visible_progress().pages, 2);
+        assert_eq!(s.visible_progress().rows_seen, 3);
+        // Contact pool capacity overflow on a streamed page is explicit before mutation.
+        let cfg = ProjectionConfig { contact_capacity: 2, last_known_capacity: 1, ..ProjectionConfig::default() };
+        let mut small = ProjectionStore::new(ctx(), cfg);
+        small.observe_visible_complete(1, 1, &[contact(1, 200, 2), contact(2, 200, 2)]).unwrap();
+        let mut cap = ScanBatch::new();
+        cap.begin_contacts_scan(2, small.generation(), true).unwrap();
+        cap.queue_contacts_page(2, small.generation(), 0,
+            vec![contact(1, 200, 2), contact(2, 200, 2), contact(3, 200, 2)], true).unwrap();
+        let before = small.memory_report();
+        assert_eq!(cap.apply_slice(&mut small, 4, 2),
+            Err(ProjectionError::CapacityExceeded(CollectionKind::ContactPool)));
+        assert_eq!(small.visible_len(), 2);
+        assert_eq!(small.memory_report().contact_rows, before.contact_rows);
     }
 }

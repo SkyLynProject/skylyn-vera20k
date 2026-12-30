@@ -437,6 +437,21 @@ pub enum QueueError {
     SingleOnly,
     CursorMismatch,
     SubmittedUnitsMismatch,
+    EffectNotSubmitted,
+    EffectAlreadyObserved,
+    EffectBeforeSubmission,
+}
+
+/// Result of cancelling every live local intent touching one actor (manual
+/// hold / player takeover). Already-native-submitted chunks stay untouched;
+/// only remaining local work is withdrawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActorCancelReport {
+    pub examined: usize,
+    pub cancelled: Vec<IntentId>,
+    /// Native chunks already accepted for cancelled group intents; these are
+    /// preserved and never withdrawn by local cancellation.
+    pub native_chunks: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -547,6 +562,9 @@ pub struct TerminalSummary {
     pub superseded_by: Option<IntentId>,
     pub native_attempt: Option<u64>,
     pub native_tick: Option<Tick>,
+    /// Tick at which independent post-submission effect observation was
+    /// recorded; accepted at most once per native-submitted intent.
+    pub effect_observed_at: Option<Tick>,
     pub group_chunks_submitted: u32,
     pub group_units_submitted: u64,
     pub group_chunks: Vec<GroupChunkRecord>,
@@ -605,6 +623,11 @@ pub struct LogicalCommandQueue<A> {
     ready_rings: [VecDeque<IntentId>; PRIORITY_BUCKETS],
     delayed: BTreeSet<(Tick, IntentId)>,
     expiry: BTreeSet<(Tick, IntentId)>,
+    /// Live (and lazily tombstoned) single-actor intents keyed by actor.
+    /// Enables per-actor hold/takeover revocation without scanning the whole
+    /// queue. Cohort intents stay under their cohort key and are never
+    /// cancelled for one member's hold.
+    actor_index: BTreeMap<ActorId, BTreeSet<IntentId>>,
     cleanup_cursor: Option<IntentId>,
     live_replaceable: usize,
     live_irreversible: usize,
@@ -629,6 +652,7 @@ impl<A: Clone> LogicalCommandQueue<A> {
             ready_rings: std::array::from_fn(|_| VecDeque::new()),
             delayed: BTreeSet::new(),
             expiry: BTreeSet::new(),
+            actor_index: BTreeMap::new(),
             cleanup_cursor: None,
             live_replaceable: 0,
             live_irreversible: 0,
@@ -823,6 +847,12 @@ impl<A: Clone> LogicalCommandQueue<A> {
     }
     fn detach_record(&mut self, id: IntentId) -> Option<IntentRecord<A>> {
         let rec = self.records.remove(&id)?;
+        if let IntentSubject::Actor { actor, .. } = rec.subject {
+            if let Some(ids) = self.actor_index.get_mut(&actor) {
+                ids.remove(&id);
+                if ids.is_empty() { self.actor_index.remove(&actor); }
+            }
+        }
         let ck = rec.canonical_key();
         if self.canonical.get(&ck) == Some(&id) { self.canonical.remove(&ck); }
         let ek = rec.exclusive_key();
@@ -869,6 +899,7 @@ impl<A: Clone> LogicalCommandQueue<A> {
             superseded_by,
             native_attempt: witness.map(|w| w.attempt_id),
             native_tick: witness.map(|w| w.tick),
+            effect_observed_at: None,
             group_chunks_submitted: chunks_submitted,
             group_units_submitted: units_submitted,
             group_chunks: chunks,
@@ -990,9 +1021,20 @@ impl<A: Clone> LogicalCommandQueue<A> {
         let mut replaceable_existing = None;
         if let Some(existing_id) = self.find_live_exclusive(&exclusive, now) {
             // If canonical duplicate already handled, this is a different action/key.
-            match self.records.get(&existing_id).map(|r| r.template.class) {
-                Some(ActionClass::Replaceable) => replaceable_existing = Some(existing_id),
-                Some(ActionClass::Irreversible) => {
+            match self.records.get(&existing_id)
+                .map(|r| (r.template.class, r.stage == IntentStage::AwaitingFinal))
+            {
+                Some((ActionClass::Replaceable, false)) => {
+                    replaceable_existing = Some(existing_id)
+                }
+                Some((ActionClass::Replaceable, true)) => {
+                    // A replaceable intent already handed to final W15/Gateway
+                    // review may have a native order in flight this frame: never
+                    // silently supersede it. The caller retries next frame.
+                    self.stats.backpressured = self.stats.backpressured.saturating_add(1);
+                    return InsertOutcome::Conflict { existing: existing_id };
+                }
+                Some((ActionClass::Irreversible, _)) => {
                     if canonical_key_of_record(self.records.get(&existing_id).expect("live")) == canonical {
                         return self.duplicate_merge(existing_id, &template);
                     }
@@ -1042,6 +1084,9 @@ impl<A: Clone> LogicalCommandQueue<A> {
         }
         if rec.group.is_some() { self.live_group = self.live_group.saturating_add(1); }
         self.records.insert(id, rec);
+        if let IntentSubject::Actor { actor, .. } = subject {
+            self.actor_index.entry(actor).or_default().insert(id);
+        }
         let outcome = match superseded {
             Some(old) => InsertOutcome::Replaced { intent_id: id, superseded: old },
             None => InsertOutcome::Inserted(id),
@@ -1471,6 +1516,69 @@ impl<A: Clone> LogicalCommandQueue<A> {
         CancelOutcome::Cancelled { previous: stage, native_chunks }
     }
 
+    /// Cancel only local pending single-actor intents owned by this exact
+    /// ActorId (Queued/Deferred/Ready/AwaitingFinal). Never touches another
+    /// actor, never touches Cohort-subject intents, and never withdraws a
+    /// NativeSubmitted intent. Indexed per actor, so bounded by that actor's
+    /// own pending intents. Already-submitted native attempts/chunks remain
+    /// owned by Gateway/Recovery and stay observable.
+    pub fn cancel_actor(&mut self, actor: ActorId, reason: CancelReason, now: Tick)
+        -> ActorCancelReport {
+        let _ = self.expire_due(now, 16);
+        let ids: Vec<IntentId> = self.actor_index.get(&actor)
+            .map(|ids| ids.iter().copied().collect()).unwrap_or_default();
+        let mut report = ActorCancelReport::default();
+        for id in ids {
+            report.examined += 1;
+            let live = self.records.get(&id).filter(|r|
+                r.barrier == self.barrier && !r.stage.is_terminal());
+            let Some(rec) = live else { continue; };
+            if !matches!(rec.subject, IntentSubject::Actor { actor: own, .. } if own == actor) {
+                continue;
+            }
+            let previous = rec.stage;
+            if matches!(previous, IntentStage::Proposed | IntentStage::Planned) {
+                // Not yet a queued logical intent; still local and cancellable.
+                if self.finish_local(id, IntentStage::Cancelled, Some(reason), now).is_some() {
+                    self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+                    report.cancelled.push(id);
+                }
+                continue;
+            }
+            if matches!(self.cancel_intent(id, reason, now),
+                CancelOutcome::Cancelled { .. })
+            {
+                report.cancelled.push(id);
+            }
+        }
+        report
+    }
+
+    /// Record independent post-submission effect observation for a native-
+    /// submitted intent. Valid only after a real Gateway witness was recorded,
+    /// at or after the witness tick, and at most once.
+    pub fn record_effect(&mut self, id: IntentId, now: Tick) -> Result<Tick, QueueError> {
+        let Some(summary) = self.terminal.get(&id) else {
+            return match self.records.get(&id) {
+                Some(rec) if rec.stage.is_terminal() => Err(QueueError::EffectNotSubmitted),
+                Some(_) => Err(QueueError::EffectNotSubmitted),
+                None => Err(QueueError::UnknownIntent),
+            };
+        };
+        if summary.stage != IntentStage::NativeSubmitted {
+            return Err(QueueError::EffectNotSubmitted);
+        }
+        if summary.effect_observed_at.is_some() {
+            return Err(QueueError::EffectAlreadyObserved);
+        }
+        let witness_tick = summary.native_tick.ok_or(QueueError::InvalidWitness)?;
+        if now < witness_tick { return Err(QueueError::EffectBeforeSubmission); }
+        if let Some(summary) = self.terminal.get_mut(&id) {
+            summary.effect_observed_at = Some(now);
+        }
+        Ok(now)
+    }
+
     pub fn intent(&self, id: IntentId) -> Option<IntentView<A>> {
         let rec = self.records.get(&id)?;
         let stage = if rec.barrier != self.barrier { IntentStage::Invalidated } else { rec.stage };
@@ -1490,6 +1598,9 @@ impl<A: Clone> LogicalCommandQueue<A> {
         self.terminal.get(&id).map(|t| t.stage)
     }
     pub fn terminal(&self, id: IntentId) -> Option<&TerminalSummary> { self.terminal.get(&id) }
+    pub fn effect_observed_at(&self, id: IntentId) -> Option<Tick> {
+        self.terminal.get(&id).and_then(|t| t.effect_observed_at)
+    }
     pub fn pending_reason(&self, id: IntentId) -> Option<PendingReason> {
         self.records.get(&id).and_then(|r| r.pending_reason)
     }
@@ -2302,5 +2413,76 @@ mod tests {
             assert!(rounds <= 64);
         }
         assert_eq!(q.stored_len(), 0);
+    }
+
+    #[test]
+    fn actor_hold_cancels_only_local_single_actor_intents_and_effect_is_once() {
+        let now = 10;
+        let mut q = LogicalCommandQueue::<Act>::new(stamp(), QueueConfig::default());
+        let a1 = queued_single(&mut q, single(now, 1, 1, Priority::NORMAL, ActionClass::Replaceable), now);
+        let a2 = queued_single(&mut q, single(now, 2, 2, Priority::NORMAL, ActionClass::Replaceable), now);
+        let group_id = id_of(q.propose_group(
+            group(now, 9, vec![actor(1), actor(2)], ChunkPolicy::Partial), now));
+        assert_eq!(q.plan(group_id, now), Ok(IntentStage::Planned));
+        assert_eq!(q.queue(group_id, now), Ok(IntentStage::Queued));
+        // Manual hold of actor 1: cancels its single-actor intent only. Actor 2
+        // and the cohort intent remain; cohort work is never cancelled for one
+        // member's hold.
+        let report = q.cancel_actor(actor(1), CancelReason::ManualOverride, now);
+        assert_eq!(report.cancelled, vec![a1]);
+        assert_eq!(report.native_chunks, 0);
+        assert_eq!(q.stage(a1), Some(IntentStage::Cancelled));
+        assert_eq!(q.terminal(a1).map(|t| t.reason), Some(Some(CancelReason::ManualOverride)));
+        assert_eq!(q.stage(a2), Some(IntentStage::Queued));
+        assert_eq!(q.stage(group_id), Some(IntentStage::Queued));
+        assert_eq!(q.submission_witness(a1), None);
+        assert!(q.cancel_actor(actor(1), CancelReason::ManualOverride, now).cancelled.is_empty());
+        // Accepted native intent is never cancelled or removed by a later hold.
+        let ready = ready_single(&mut q, single(now, 3, 3, Priority::NORMAL, ActionClass::Replaceable), now);
+        let work = q.take_ready(now, DrainBudget::new(10, 10));
+        assert_eq!(work.len(), 1);
+        assert_eq!(q.record_native_submission(ready, witness(17, now), now), Ok(()));
+        let later = q.cancel_actor(actor(3), CancelReason::ManualOverride, now + 1);
+        assert!(later.cancelled.is_empty());
+        assert_eq!(q.stage(ready), Some(IntentStage::NativeSubmitted));
+        assert_eq!(q.submission_witness(ready).map(|w| w.attempt_id()), Some(17));
+        // Effect observation: only after real submission, once, and not before
+        // the witness tick.
+        assert_eq!(q.record_effect(ready, now), Ok(now));
+        assert_eq!(q.record_effect(ready, now + 1), Err(QueueError::EffectAlreadyObserved));
+        assert_eq!(q.effect_observed_at(ready), Some(now));
+        let pending = queued_single(&mut q, single(now, 4, 4, Priority::NORMAL, ActionClass::Replaceable), now);
+        assert_eq!(q.record_effect(pending, now), Err(QueueError::EffectNotSubmitted));
+        assert_eq!(q.record_effect(IntentId(9999), now), Err(QueueError::UnknownIntent));
+    }
+
+    #[test]
+    fn awaiting_final_replaceable_intent_is_not_silently_superseded() {
+        let now = 10;
+        let mut q = LogicalCommandQueue::<Act>::new(stamp(), QueueConfig::default());
+        let id1 = ready_single(&mut q, single(now, 1, 1, Priority::NORMAL, ActionClass::Replaceable), now);
+        let work = q.take_ready(now, DrainBudget::new(10, 10));
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].intent_id(), id1);
+        assert_eq!(q.stage(id1), Some(IntentStage::AwaitingFinal));
+        // Different action for the same actor/scope while the first is in final
+        // admission: conflict, not a silent supersede that could orphan a real
+        // native acceptance.
+        let conflict = q.propose(single(now, 1, 2, Priority::NORMAL, ActionClass::Replaceable), now);
+        assert_eq!(conflict, InsertOutcome::Conflict { existing: id1 });
+        assert_eq!(q.stage(id1), Some(IntentStage::AwaitingFinal));
+        assert_eq!(q.submission_witness(id1), None);
+        // Once final admission defers it back to local Deferred, replacement works.
+        assert!(q.defer(id1, PendingReason::FinalBackpressure, None, now));
+        let replace = q.propose(single(now, 1, 2, Priority::NORMAL, ActionClass::Replaceable), now);
+        match replace {
+            InsertOutcome::Replaced { intent_id, superseded } => {
+                assert_eq!(superseded, id1);
+                assert_ne!(intent_id, id1);
+                assert_eq!(q.stage(id1), Some(IntentStage::Superseded));
+                assert_eq!(q.stage(intent_id), Some(IntentStage::Proposed));
+            }
+            other => panic!("expected replace, got {other:?}"),
+        }
     }
 }

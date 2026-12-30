@@ -1513,7 +1513,8 @@ impl Runtime {
                         match kind{ErrandKind::Suicide=>suicide_n+=1,ErrandKind::Bomb=>bomb_n+=1,ErrandKind::C4=>c4_n+=1}
                         errand_attempted=true;continue;
                     }
-                    DomainCollectResult::Deferred|DomainCollectResult::Rejected=>{
+                    DomainCollectResult::Deferred=>continue,
+                    DomainCollectResult::Rejected=>{
                         self.specialist.cooldown.insert(q.who.id,now.saturating_add(90));continue;
                     }
                 }
@@ -1542,7 +1543,8 @@ impl Runtime {
                 return match self.w15_collect_new_tasks(f,passes::SPECIALIST,tasks,
                     &BTreeSet::new(),DomainCollectOptions::default()){
                     DomainCollectResult::Collected(_)=>(report,true),
-                    DomainCollectResult::Deferred|DomainCollectResult::Rejected=>{
+                    DomainCollectResult::Deferred=> (report,false),
+                    DomainCollectResult::Rejected=>{
                         self.specialist.cooldown.insert(actor_id,now.saturating_add(90));
                         (report,false)
                     }

@@ -430,7 +430,11 @@ impl Runtime {
                 match self.w15_collect_new_task(f,passes::FRONT_RESPOND,spec,&BTreeSet::new(),
                     DomainCollectOptions::default(),Box::new(MarchIntent{actor,ty,goal,new_wave})){
                     DomainCollectResult::Collected(_) => Report::Waiting,
-                    DomainCollectResult::Deferred|DomainCollectResult::Rejected =>
+                    // Deferred means the logical intent was staged/queued for a
+                    // later frame, not a native refusal; only Rejected stops a
+                    // non-autonomous delegated run.
+                    DomainCollectResult::Deferred => Report::Waiting,
+                    DomainCollectResult::Rejected =>
                         if f.autonomous { Report::Waiting } else { Report::Stopped("advance refused") },
                 }
             }
@@ -630,7 +634,7 @@ impl Runtime {
                 DomainCollectOptions::default(),
                 Box::new(InvulnAvoidIntent { actor: proposal.actor }),
             );
-            if matches!(result, DomainCollectResult::Deferred | DomainCollectResult::Rejected) {
+            if matches!(result, DomainCollectResult::Rejected) {
                 self.director.invuln_avoid.on_dropped(proposal.actor);
             }
         }
@@ -1207,7 +1211,7 @@ impl Runtime {
             );
             if matches!(
                 result,
-                DomainCollectResult::Deferred | DomainCollectResult::Rejected
+                DomainCollectResult::Rejected
             ) {
                 self.director.screen_ops.on_dropped(proposal.actor, f.now);
             }

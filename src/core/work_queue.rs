@@ -511,6 +511,8 @@ pub enum QueueError {
     JobNotFound(JobId),
     /// Job is not currently in flight.
     JobNotInFlight(JobId),
+    /// Job is not in a ready/parked state that accepts pre-dispatch updates.
+    JobNotReady(JobId),
     /// `Progress` requires explicit resume parameters.
     ResumeRequired(JobId),
 }
@@ -550,6 +552,7 @@ impl fmt::Display for QueueError {
             Self::EpochOverflow => f.write_str("epoch counter overflow"),
             Self::JobNotFound(id) => write!(f, "job not found: {id:?}"),
             Self::JobNotInFlight(id) => write!(f, "job not in flight: {id:?}"),
+            Self::JobNotReady(id) => write!(f, "job is not ready: {id:?}"),
             Self::ResumeRequired(id) => {
                 write!(f, "progress result requires resume parameters: {id:?}")
             }
@@ -804,6 +807,28 @@ impl WorkQueue {
         self.slots[index].job
     }
 
+    /// Updates the worst-case estimate and work-unit allowance of a ready
+    /// job before dispatch (for example a host phase whose admission bound is
+    /// derived from the current callback envelope). Heap ordering depends only
+    /// on due/deadline/sequence, so ordering is unchanged and this is O(1).
+    pub fn set_job_estimate(
+        &mut self,
+        job_id: JobId,
+        estimate: u64,
+        work_units: u32,
+    ) -> Result<(), QueueError> {
+        let index = self.valid_slot_index(job_id)?;
+        if self.slots[index].state != SlotState::Ready {
+            return Err(QueueError::JobNotReady(job_id));
+        }
+        let Some(job) = self.slots[index].job.as_mut() else {
+            return Err(QueueError::JobNotFound(job_id));
+        };
+        job.estimate = estimate;
+        job.work_units = work_units;
+        Ok(())
+    }
+
     /// Enqueues a new job at logical frame `now`.
     ///
     /// Validates deadline, epoch, scope version, lane capacity, and active job
@@ -982,7 +1007,34 @@ impl WorkQueue {
             return None;
         }
         let job = self.slots[index].job?;
-        if !self.job_is_current(&job) || job.due > now {
+        if !self.job_is_current(&job) {
+            // Stale ready jobs are reclaimed lazily at direct-claim time so
+            // a host phase handle can never be blocked forever by a stale slot.
+            // Remove the indexed heap entry before releasing the slot.
+            let priority = job.priority;
+            let lane = job.lane;
+            let recorded_pos = self.slots[index].heap_pos;
+            {
+                let WorkQueue { slots, buckets, .. } = self;
+                if let Some(lane_heap) = buckets[priority.index()].lanes.get_mut(&lane) {
+                    let position = if recorded_pos < lane_heap.heap.len()
+                        && lane_heap.heap[recorded_pos] == job_id
+                    {
+                        Some(recorded_pos)
+                    } else {
+                        lane_heap.heap.iter().position(|id| *id == job_id)
+                    };
+                    if let Some(position) = position {
+                        heap_remove_at(&mut lane_heap.heap, slots, position);
+                    }
+                }
+            }
+            self.remove_lane_if_empty(priority, lane);
+            self.release_slot(index);
+            self.stats.stale_dropped = self.stats.stale_dropped.saturating_add(1);
+            return None;
+        }
+        if job.due > now {
             return None;
         }
         match self.dispatch_frame {
@@ -3730,5 +3782,69 @@ mod tests {
         assert!(stats_a.stale_dropped > 0);
         assert!(stats_a.budget_denials > 0);
         assert!(stats_a.epoch > 0);
+    }
+
+    #[test]
+    fn set_job_estimate_gates_claim_and_stale_claim_is_reclaimed() {
+        let config = WorkQueueConfig {
+            aging_interval: 10_000,
+            max_dispatches_per_frame: 100,
+            ..WorkQueueConfig::default()
+        };
+        let mut queue = WorkQueue::new(config).unwrap();
+        let job = queue
+            .enqueue(
+                0,
+                JobSpec::new(LANE_A, ScopeId(1), Priority::P1, 0).with_estimate(1_000),
+            )
+            .unwrap();
+        // 60k budget with 50k reserves leaves a 10k planning envelope.
+        let mut window = wide_window(60_000, 0);
+        queue.set_job_estimate(job.id, 50_000, 10).unwrap();
+        assert_eq!(queue.job(job.id).unwrap().estimate, 50_000);
+        assert_eq!(queue.job(job.id).unwrap().work_units, 10);
+        assert!(queue.claim_due(job.id, 0, &window).is_none());
+        assert_eq!(queue.stats().budget_denials, 1);
+        assert_eq!(queue.job(job.id).unwrap().estimate, 50_000);
+        queue.set_job_estimate(job.id, 5_000, 10).unwrap();
+        let claimed = queue.claim_due(job.id, 0, &window).unwrap();
+        assert_eq!(claimed.estimate, 5_000);
+        charge_step(&mut window, claimed.estimate);
+        assert_eq!(
+            queue.set_job_estimate(job.id, 6_000, 1),
+            Err(QueueError::JobNotReady(job.id))
+        );
+        assert_eq!(
+            queue
+                .finish_step(job.id, StepResult::Done, None, 0)
+                .unwrap(),
+            FinishStatus::Completed
+        );
+        assert_eq!(
+            queue.set_job_estimate(job.id, 1, 1),
+            Err(QueueError::JobNotFound(job.id))
+        );
+        assert_queue_invariants(&queue);
+
+        // Stale direct claims are reclaimed and counted, never left blocking.
+        let mut queue = WorkQueue::new(WorkQueueConfig {
+            aging_interval: 10_000,
+            max_dispatches_per_frame: 100,
+            ..WorkQueueConfig::default()
+        })
+        .unwrap();
+        let stale = queue
+            .enqueue(
+                0,
+                JobSpec::new(LANE_A, ScopeId(7), Priority::P0, 0).with_estimate(10),
+            )
+            .unwrap();
+        queue.invalidate_scope(ScopeId(7), 3).unwrap();
+        let window = wide_window(500_000, 0);
+        assert!(queue.claim_due(stale.id, 0, &window).is_none());
+        assert_eq!(queue.stats().stale_dropped, 1);
+        assert_eq!(queue.stats().active_jobs, 0);
+        assert!(queue.job(stale.id).is_none());
+        assert_queue_invariants(&queue);
     }
 }

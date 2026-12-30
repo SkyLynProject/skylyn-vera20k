@@ -780,7 +780,8 @@ impl Runtime {
         let _attempted = matches!(result, DomainCollectResult::Collected(_));
         match result {
             DomainCollectResult::Collected(_) => Report::Waiting,
-            DomainCollectResult::Deferred | DomainCollectResult::Rejected => {
+            DomainCollectResult::Deferred => Report::Waiting,
+            DomainCollectResult::Rejected => {
                 if let Some((post,new_attempt))=special_escape {
                     if new_attempt {
                         self.director.engagement.special.note_attempt(actor,post,f.now,false);

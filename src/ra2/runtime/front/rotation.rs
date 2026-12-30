@@ -245,7 +245,8 @@ impl Runtime {
                 DomainCollectOptions::default(), Box::new(RotateIntent { actor: u.id, ty: u.ty, post }));
             match result {
                 DomainCollectResult::Collected(_) => return Report::Waiting,
-                DomainCollectResult::Deferred | DomainCollectResult::Rejected => {
+                DomainCollectResult::Deferred => return Report::Waiting,
+                DomainCollectResult::Rejected => {
                     return if f.autonomous { Report::Waiting } else { Report::Stopped("withdrawal refused") };
                 }
             }

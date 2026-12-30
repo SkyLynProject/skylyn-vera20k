@@ -1120,7 +1120,8 @@ impl Runtime{
                 DomainCollectOptions::default(),Box::new(AssetGuardIntent{actor:a.id,ty:a.ty,at:a.at,
                     site:site.id,site_ty:site.ty,kind})){
                 DomainCollectResult::Collected(_)=>{return Report::Waiting;}
-                DomainCollectResult::Deferred|DomainCollectResult::Rejected=>{
+                DomainCollectResult::Deferred=>return Report::Waiting,
+                DomainCollectResult::Rejected=>{
                     self.ground_ops.asset_guard_cooldown.insert(a.id,f.now.saturating_add(90));
                     return Report::Waiting;
                 }
@@ -1372,7 +1373,8 @@ impl Runtime{
             match self.w15_collect_new_task(f,passes::FRONT_POSE,spec,&std::collections::BTreeSet::new(),
                 DomainCollectOptions::default(),Box::new(PoseIntent{q})){
                 DomainCollectResult::Collected(_)=>{return Report::Waiting;}
-                DomainCollectResult::Deferred|DomainCollectResult::Rejected=>{
+                DomainCollectResult::Deferred=>break,
+                DomainCollectResult::Rejected=>{
                     self.ground_ops.cooldown.insert(a.id,f.now.saturating_add(90));break;
                 }
             }

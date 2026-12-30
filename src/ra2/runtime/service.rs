@@ -883,8 +883,8 @@ impl Runtime {
         match self.w15_collect_new_task(f,passes::SERVICE,spec,&BTreeSet::new(),opts,
             Box::new(PurchaseIntent{scope,before,cost,kind,ty,source,sent:f.now,
                 expansion,counter,increment_purchases})){
-            DomainCollectResult::Collected(_)=>Report::Waiting,
-            _=>if f.autonomous{Report::Waiting}else{Report::Stopped("production lease unavailable")},
+            DomainCollectResult::Collected(_)|DomainCollectResult::Deferred=>Report::Waiting,
+            DomainCollectResult::Rejected=>if f.autonomous{Report::Waiting}else{Report::Stopped("production lease unavailable")},
         }
     }
 }

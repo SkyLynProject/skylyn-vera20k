@@ -38,6 +38,7 @@ use skylyn::core::work_queue::{
     WakeReport, WorkCursor, WorkQueue, WorkQueueConfig, WorkQueueStats,
 };
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::fmt;
 
 /// Default target work units (legal unit transactions) per sim-frame callback.
@@ -93,48 +94,67 @@ pub(super) fn normalize_budget_left(raw: i32) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(super) enum Phase {
+    // P0: cheap safety/receipt lanes due every sim frame.
+    /// P0 event inbox drain (legal events into projection/authority dirty sets).
+    Events = 0,
     /// P0 native dispatch/effect receipts, recovery journals, refunds.
-    Receipts = 0,
+    Receipts = 1,
     /// P0 authority/ownership/manual-hold revocation checks.
-    Revocation = 1,
+    Revocation = 2,
     /// P0 urgent visible-danger / final-safety preparation.
-    Safety = 2,
+    Safety = 3,
+    // P1: active game loop (opening/production/mining/combat).
     /// P1 own roster / legal visible projection refresh slice.
-    Projection = 3,
-    /// P1 economy slice (cash, power, offers, construction planning).
-    Economy = 4,
+    Projection = 4,
+    /// P1 opening/build-order progression slice.
+    Opening = 5,
     /// P1 production/delivery slice.
-    Production = 5,
+    Production = 6,
+    /// P1 mining/harvester income slice.
+    Mining = 7,
     /// P1 active-front combat slice.
-    ActiveFront = 6,
+    ActiveFront = 8,
+    // P2: economy/aux/specialists/front.
+    /// P2 economy slice (cash, power, offers, construction planning).
+    Economy = 9,
+    /// P2 auxiliary production/air/naval/intel/avoidance slice.
+    Auxiliary = 10,
     /// P2 specialist/ability/hospital slice.
-    Specialist = 7,
+    Specialist = 11,
     /// P2 group/team assignment slice.
-    Group = 8,
+    Group = 12,
+    /// P2 front/contact tactical slice.
+    Front = 13,
     /// P2 service/repair/transport slice.
-    Service = 9,
+    Service = 14,
+    // P3: cold strategy/reconcile.
     /// P3 long-term strategy/expansion slice.
-    Strategy = 10,
+    Strategy = 15,
     /// P3 cold-roster/backfill slice.
-    Backfill = 11,
+    Backfill = 16,
     /// P3 background reconcile/match-state cleanup slice.
-    Reconcile = 12,
+    Reconcile = 17,
 }
 
 impl Phase {
     /// Number of fixed phases.
-    pub(super) const COUNT: usize = 13;
+    pub(super) const COUNT: usize = 18;
     /// All phases in deterministic order.
     pub(super) const ALL: [Self; Self::COUNT] = [
+        Self::Events,
         Self::Receipts,
         Self::Revocation,
         Self::Safety,
         Self::Projection,
-        Self::Economy,
+        Self::Opening,
         Self::Production,
+        Self::Mining,
         Self::ActiveFront,
+        Self::Economy,
+        Self::Auxiliary,
         Self::Specialist,
         Self::Group,
+        Self::Front,
         Self::Service,
         Self::Strategy,
         Self::Backfill,
@@ -149,15 +169,20 @@ impl Phase {
     /// Stable lane identifier (unique per phase so lane fairness rotates).
     pub(super) const fn lane(self) -> LaneId {
         match self {
+            Self::Events => LaneId(4),
             Self::Receipts => LaneId(1),
             Self::Revocation => LaneId(2),
             Self::Safety => LaneId(3),
             Self::Projection => LaneId(10),
+            Self::Opening => LaneId(14),
             Self::Economy => LaneId(11),
             Self::Production => LaneId(12),
+            Self::Mining => LaneId(15),
             Self::ActiveFront => LaneId(13),
+            Self::Auxiliary => LaneId(23),
             Self::Specialist => LaneId(20),
             Self::Group => LaneId(21),
+            Self::Front => LaneId(24),
             Self::Service => LaneId(22),
             Self::Strategy => LaneId(30),
             Self::Backfill => LaneId(31),
@@ -168,9 +193,18 @@ impl Phase {
     /// Scheduling priority bucket for this phase.
     pub(super) const fn priority(self) -> Priority {
         match self {
-            Self::Receipts | Self::Revocation | Self::Safety => Priority::P0,
-            Self::Projection | Self::Economy | Self::Production | Self::ActiveFront => Priority::P1,
-            Self::Specialist | Self::Group | Self::Service => Priority::P2,
+            Self::Events | Self::Receipts | Self::Revocation | Self::Safety => Priority::P0,
+            Self::Projection
+            | Self::Opening
+            | Self::Production
+            | Self::Mining
+            | Self::ActiveFront => Priority::P1,
+            Self::Economy
+            | Self::Auxiliary
+            | Self::Specialist
+            | Self::Group
+            | Self::Front
+            | Self::Service => Priority::P2,
             Self::Strategy | Self::Backfill | Self::Reconcile => Priority::P3,
         }
     }
@@ -179,11 +213,15 @@ impl Phase {
     /// phases run every 2-20 frames so they do not run every tick.
     pub(super) const fn period(self) -> u64 {
         match self {
-            Self::Receipts | Self::Revocation | Self::Safety | Self::Projection => 1,
-            Self::ActiveFront => 2,
+            Self::Events
+            | Self::Receipts
+            | Self::Revocation
+            | Self::Safety
+            | Self::Projection => 1,
+            Self::Opening | Self::Mining | Self::ActiveFront | Self::Front => 2,
             Self::Economy | Self::Production => 3,
             Self::Group => 4,
-            Self::Specialist => 5,
+            Self::Auxiliary | Self::Specialist => 5,
             Self::Service => 6,
             Self::Backfill => 10,
             Self::Strategy => 15,
@@ -192,20 +230,25 @@ impl Phase {
     }
 
     /// Bounded work-unit (legal unit transaction) allowance for one slice.
-    /// Total if every phase were due on one frame is 76 units, below the
-    /// default 100-unit sim-frame target; P0 totals 10 units so lower-budget
+    /// Total if every phase were due on one frame is 98 units, below the
+    /// default 100-unit sim-frame target; P0 totals 14 units so lower-budget
     /// dynamic targets retain room for P1-P3 fairness.
     pub(super) const fn slice_units(self) -> u32 {
         match self {
+            Self::Events => 4,
             Self::Receipts => 4,
             Self::Revocation => 2,
             Self::Safety => 4,
-            Self::Projection => 10,
+            Self::Projection => 6,
+            Self::Opening => 6,
             Self::Economy => 8,
             Self::Production => 8,
-            Self::ActiveFront => 10,
+            Self::Mining => 6,
+            Self::ActiveFront => 8,
+            Self::Auxiliary => 6,
             Self::Specialist => 6,
             Self::Group => 6,
+            Self::Front => 6,
             Self::Service => 4,
             Self::Strategy => 6,
             Self::Backfill => 4,
@@ -216,15 +259,20 @@ impl Phase {
     /// Human-readable phase name for deterministic diagnostics.
     pub(super) const fn label(self) -> &'static str {
         match self {
+            Self::Events => "events",
             Self::Receipts => "receipts",
             Self::Revocation => "revocation",
             Self::Safety => "safety",
             Self::Projection => "projection",
+            Self::Opening => "opening",
             Self::Economy => "economy",
             Self::Production => "production",
+            Self::Mining => "mining",
             Self::ActiveFront => "active_front",
+            Self::Auxiliary => "auxiliary",
             Self::Specialist => "specialist",
             Self::Group => "group",
+            Self::Front => "front",
             Self::Service => "service",
             Self::Strategy => "strategy",
             Self::Backfill => "backfill",
@@ -305,10 +353,10 @@ pub(super) struct FrameSchedulerConfig {
     pub(super) base_step_cost: u64,
     /// Whether to seed the 13 fixed recurring phase jobs.
     pub(super) seed_fixed_phases: bool,
-    /// Production host mode: seed only the heavy Strategy phase eagerly; any
-    /// other fixed phase is seeded lazily on its first direct
-    /// `next_phase_slice` request. Full tests/default keep all 13 seeded.
-    pub(super) seed_strategy_only: bool,
+    /// Production host mode: eagerly seed the P0 lanes (Receipts, Revocation,
+    /// Safety) plus Strategy; activate every P1-P3 lane lazily on first
+    /// direct request or explicit activation. Full-mode default seeds all.
+    pub(super) lazy_host_phases: bool,
     /// Bound on stale-root cleanup per poll in the underlying queue.
     pub(super) max_stale_cleanup_per_poll: u32,
 }
@@ -331,7 +379,7 @@ impl Default for FrameSchedulerConfig {
             unit_cost_estimate: DEFAULT_UNIT_COST_ESTIMATE,
             base_step_cost: DEFAULT_BASE_STEP_COST,
             seed_fixed_phases: true,
-            seed_strategy_only: false,
+            lazy_host_phases: false,
             max_stale_cleanup_per_poll: DEFAULT_MAX_STALE_CLEANUP,
         }
     }
@@ -342,14 +390,14 @@ impl FrameSchedulerConfig {
     /// phases are seeded lazily only when the host explicitly requests them.
     pub(super) fn host_default() -> Self {
         Self {
-            seed_strategy_only: true,
+            lazy_host_phases: true,
             ..Self::default()
         }
     }
 
     /// Validates configuration and builds the underlying queue config.
     pub(super) fn validate(&self) -> Result<(), FrameSchedulerError> {
-        if self.seed_fixed_phases && !self.seed_strategy_only && self.max_jobs < Phase::COUNT {
+        if self.seed_fixed_phases && !self.lazy_host_phases && self.max_jobs < Phase::COUNT {
             return Err(FrameSchedulerError::InvalidConfig(
                 "max_jobs must fit all fixed phases",
             ));
@@ -602,6 +650,8 @@ pub(super) struct CallbackMetrics {
     pub(super) decisions: u64,
     /// Budget denials recorded by the queue during this callback.
     pub(super) budget_denials: u64,
+    /// Bounded scheduler probes (due checks/claims) in this callback.
+    pub(super) scheduler_probes: u64,
     /// Work-quota stops recorded by the queue during this callback.
     pub(super) work_quota_hits: u64,
     /// Dispatch-cap stops recorded by the queue during this callback.
@@ -665,6 +715,12 @@ pub(super) struct FrameSchedulerMetrics {
     pub(super) decisions: u64,
     /// Cumulative queue budget denials.
     pub(super) budget_denials: u64,
+    /// Cumulative bounded scheduler probes (one per phase/job inspected).
+    pub(super) scheduler_probes: u64,
+    /// Cumulative due-phase deferrals (budget/quota/cap) per fixed phase.
+    pub(super) phase_deferrals: [u64; Phase::COUNT],
+    /// Maximum wait age (logical frames) observed when a phase was dispatched.
+    pub(super) phase_max_wait_age: [u64; Phase::COUNT],
     /// Cumulative work-quota stops.
     pub(super) work_quota_hits: u64,
     /// Cumulative dispatch-cap stops.
@@ -724,6 +780,7 @@ struct CallbackAccounting {
     decisions: u64,
     parked: u64,
     unfinished_slices: u64,
+    scheduler_probes: u64,
 }
 
 /// Adapter-side frame scheduler owning the work queue and current callback
@@ -742,6 +799,9 @@ pub(super) struct FrameScheduler {
     active: Option<ActiveSlice>,
     fixed_phase_ids: [Option<JobId>; Phase::COUNT],
     fixed_phase_due: [u64; Phase::COUNT],
+    /// Active fixed-phase plan bitmask. Lazy host mode starts with P0 +
+    /// Strategy; other lanes join on activation and survive epoch bumps.
+    active_phases: u32,
     fixed_seed_dirty: bool,
     fixed_seed_epoch: u64,
     fixed_seed_seat: i64,
@@ -760,6 +820,13 @@ impl FrameScheduler {
         config.validate()?;
         let queue = WorkQueue::new(config.queue_config())?;
         let metrics_baseline_stats = *queue.stats();
+        let active_phases = if !config.seed_fixed_phases {
+            0
+        } else if config.lazy_host_phases {
+            Self::host_eager_phase_mask()
+        } else {
+            Self::all_phase_mask()
+        };
         Ok(Self {
             seat_id,
             config,
@@ -773,6 +840,7 @@ impl FrameScheduler {
             active: None,
             fixed_phase_ids: [None; Phase::COUNT],
             fixed_phase_due: [0; Phase::COUNT],
+            active_phases,
             fixed_seed_dirty: true,
             fixed_seed_epoch: 0,
             fixed_seed_seat: seat_id,
@@ -1044,27 +1112,86 @@ impl FrameScheduler {
     /// scanning or rotating other priorities/lanes. Returns `None` immediately
     /// when the cached due frame is in the future, a previous slice is still
     /// active, or the job is unaffordable/not due. If the phase has not been
-    /// seeded yet (host lightweight mode), it is seeded lazily on first call.
+    /// seeded yet (host lightweight mode), it is activated and seeded lazily.
     pub(super) fn next_phase_slice(&mut self, phase: Phase) -> Option<FrameSlice> {
+        self.next_phase_slice_with_estimate(phase, None)
+    }
+
+    /// Like `next_phase_slice`, but reserves `estimate` (when `Some`) as the
+    /// worst-case planning bound for this slice. Hosts use this for heavy
+    /// phases whose admission bound must be derived from the current callback
+    /// envelope (for example `min(planning_available, worst_case)`). The
+    /// default phase estimate is restored on deferral and on the next cycle.
+    pub(super) fn next_phase_slice_with_estimate(
+        &mut self,
+        phase: Phase,
+        estimate: Option<u64>,
+    ) -> Option<FrameSlice> {
         if self.active.is_some() || self.window.is_none() {
             return None;
         }
         let index = phase.index();
+        let frame = self.callback_frame;
+        self.note_probes(1);
         if self.fixed_phase_ids[index].is_none() {
             if !self.config.seed_fixed_phases {
                 return None;
             }
-            self.seed_phase_if_missing(phase, self.callback_frame);
+            self.seed_phase_if_missing(phase, frame);
         }
-        let job_id = self.fixed_phase_ids[index]?;
-        let frame = self.callback_frame;
+        let mut job_id = self.fixed_phase_ids[index]?;
+        // Repair a missing or stale handle before trusting the due cache.
+        let stale = match self.queue.job(job_id) {
+            None => true,
+            Some(job) => !self.queue.accepts(job.epoch, job.version, job.scope),
+        };
+        if stale {
+            let _ = self.queue.cancel(job_id);
+            self.fixed_phase_ids[index] = None;
+            self.fixed_phase_due[index] = 0;
+            self.seed_phase_if_missing(phase, frame);
+            job_id = self.fixed_phase_ids[index]?;
+        }
         if self.fixed_phase_due[index] > frame {
             return None;
         }
-        let job = {
-            let window = self.window.as_ref()?;
-            self.queue.claim_due(job_id, frame, window)?
+        let default_estimate = self.phase_estimate(phase);
+        let requested = estimate.unwrap_or(default_estimate);
+        let Some(before) = self.queue.job(job_id) else {
+            return None;
         };
+        if requested != before.estimate
+            && self
+                .queue
+                .set_job_estimate(job_id, requested, phase.slice_units())
+                .is_err()
+        {
+            return None;
+        }
+        let denials_before = self.queue.stats().budget_denials;
+        let quota_before = self.queue.stats().work_quota_hits;
+        let cap_before = self.queue.stats().dispatch_cap_hits;
+        let claimed = {
+            let window = self.window.as_ref()?;
+            self.queue.claim_due(job_id, frame, window)
+        };
+        let Some(job) = claimed else {
+            if estimate.is_some() && self.queue.job(job_id).is_some() {
+                let _ = self
+                    .queue
+                    .set_job_estimate(job_id, default_estimate, phase.slice_units());
+            }
+            let stats = self.queue.stats();
+            if stats.budget_denials > denials_before
+                || stats.work_quota_hits > quota_before
+                || stats.dispatch_cap_hits > cap_before
+            {
+                self.note_deferral(phase);
+            }
+            return None;
+        };
+        self.metrics.phase_max_wait_age[index] =
+            self.metrics.phase_max_wait_age[index].max(job.age);
         let begun = {
             let window = self.window.as_mut()?;
             window.begin_planning(job.estimate)
@@ -1074,10 +1201,11 @@ impl FrameScheduler {
             let _ = self.queue.finish_step(
                 job.id,
                 StepResult::Backpressure,
-                Some(JobResume::new(retry_due, job.estimate, job.work_units)),
+                Some(JobResume::new(retry_due, default_estimate, phase.slice_units())),
                 frame,
             );
             self.fixed_phase_due[index] = retry_due;
+            self.note_deferral(phase);
             return None;
         }
         self.active = Some(ActiveSlice {
@@ -1090,6 +1218,76 @@ impl FrameScheduler {
             seat_id: self.seat_id,
             frame,
         })
+    }
+
+    /// Deterministic fair selection across all actives fixed phases: chooses
+    /// the due phase with the best effective priority (including aging), then
+    /// promotion, deadline, longest wait, base priority, lane and sequence.
+    /// Bounded to the <=18 active fixed phase handles; never scans external
+    /// queue jobs. Returns `None` when no active phase is due or admission is
+    /// denied by budget/work quota/dispatch cap.
+    pub(super) fn next_due_slice(&mut self) -> Option<FrameSlice> {
+        if self.active.is_some() || self.window.is_none() {
+            return None;
+        }
+        let frame = self.callback_frame;
+        let config = *self.queue.config();
+        let mut best: Option<(u8, u8, u64, Reverse<u64>, u8, u16, u64, Phase)> = None;
+        let mut missing = false;
+        for phase in Phase::ALL {
+            let index = phase.index();
+            if self.active_phases & (1 << index) == 0 {
+                continue;
+            }
+            let Some(job_id) = self.fixed_phase_ids[index] else {
+                continue;
+            };
+            self.note_probes(1);
+            let Some(job) = self.queue.job(job_id) else {
+                self.fixed_phase_ids[index] = None;
+                self.fixed_phase_due[index] = 0;
+                missing = true;
+                continue;
+            };
+            if !self.queue.accepts(job.epoch, job.version, job.scope) {
+                let _ = self.queue.cancel(job_id);
+                self.fixed_phase_ids[index] = None;
+                self.fixed_phase_due[index] = 0;
+                missing = true;
+                continue;
+            }
+            if job.due > frame {
+                continue;
+            }
+            let effective = job.effective_priority(frame, &config);
+            let base = job.priority.rank();
+            let promotion = base.saturating_sub(effective.rank());
+            let key = (
+                effective.rank(),
+                u8::MAX - promotion,
+                job.deadline.unwrap_or(u64::MAX),
+                Reverse(job.wait_age(frame)),
+                base,
+                job.lane.0,
+                job.seq,
+            );
+            let replace = match best {
+                Some((c0, c1, c2, c3, c4, c5, c6, _)) => {
+                    key < (c0, c1, c2, c3, c4, c5, c6)
+                }
+                None => true,
+            };
+            if replace {
+                best = Some((
+                    key.0, key.1, key.2, key.3, key.4, key.5, key.6, phase,
+                ));
+            }
+        }
+        if missing {
+            self.ensure_fixed_phases(frame);
+        }
+        let (_, _, _, _, _, _, _, phase) = best?;
+        self.next_phase_slice(phase)
     }
 
     /// Currently in-flight slice, if any.
@@ -1253,6 +1451,32 @@ impl FrameScheduler {
         self.metrics.decisions = self.metrics.decisions.saturating_add(decisions);
     }
 
+    fn note_probes(&mut self, count: u64) {
+        self.callback_accounting.scheduler_probes =
+            self.callback_accounting.scheduler_probes.saturating_add(count);
+        self.metrics.scheduler_probes = self.metrics.scheduler_probes.saturating_add(count);
+    }
+
+    fn note_deferral(&mut self, phase: Phase) {
+        let index = phase.index();
+        self.metrics.phase_deferrals[index] =
+            self.metrics.phase_deferrals[index].saturating_add(1);
+    }
+
+    const fn all_phase_mask() -> u32 {
+        (1u32 << Phase::COUNT) - 1
+    }
+
+    /// Production host eager lanes: P0 receipts/revocation/safety every sim
+    /// frame plus the cold Strategy phase. Events and all P1/P2 lanes join
+    /// lazily on first activation so idle callbacks never touch them.
+    const fn host_eager_phase_mask() -> u32 {
+        (1u32 << Phase::Receipts.index())
+            | (1u32 << Phase::Revocation.index())
+            | (1u32 << Phase::Safety.index())
+            | (1u32 << Phase::Strategy.index())
+    }
+
     /// Ends the active callback and returns its metrics.
     ///
     /// An unfinished in-flight slice (for example an early return in the host
@@ -1269,7 +1493,7 @@ impl FrameScheduler {
             if let Some(window) = self.window.as_mut() {
                 let _ = window.abort_planning();
             }
-            let _ = self.queue.finish_step(
+            let outcome = self.queue.finish_step(
                 active.job.id,
                 StepResult::Backpressure,
                 Some(JobResume::new(
@@ -1279,6 +1503,24 @@ impl FrameScheduler {
                 )),
                 frame,
             );
+            if let Some(phase) = active.phase {
+                let index = phase.index();
+                match outcome {
+                    Ok(FinishStatus::Requeued) | Ok(FinishStatus::Retried) => {
+                        self.fixed_phase_due[index] = frame.saturating_add(1);
+                    }
+                    Ok(FinishStatus::Completed)
+                    | Ok(FinishStatus::Cancelled)
+                    | Ok(FinishStatus::StaleDropped) => {
+                        if self.fixed_phase_ids[index] == Some(active.job.id) {
+                            self.fixed_phase_ids[index] = None;
+                            self.fixed_phase_due[index] = 0;
+                            self.fixed_seed_dirty = true;
+                        }
+                    }
+                    Ok(FinishStatus::Parked) | Err(_) => {}
+                }
+            }
             self.callback_accounting.unfinished_slices =
                 self.callback_accounting.unfinished_slices.saturating_add(1);
             self.metrics.unfinished_slices = self.metrics.unfinished_slices.saturating_add(1);
@@ -1303,6 +1545,7 @@ impl FrameScheduler {
             processed_units: accounting.processed_units,
             decisions: accounting.decisions,
             budget_denials: delta(baseline.budget_denials, current.budget_denials),
+            scheduler_probes: accounting.scheduler_probes,
             work_quota_hits: delta(baseline.work_quota_hits, current.work_quota_hits),
             dispatch_cap_hits: delta(baseline.dispatch_cap_hits, current.dispatch_cap_hits),
             deadline_misses: delta(baseline.deadline_misses, current.deadline_misses),
@@ -1387,9 +1630,13 @@ impl FrameScheduler {
         let scope = phase.scope(self.seat_id);
         self.queue.invalidate_scope(scope, min_version)?;
         let index = phase.index();
+        self.active_phases |= 1u32 << index;
         if let Some(old) = self.fixed_phase_ids[index].take() {
             self.fixed_phase_due[index] = 0;
-            let _ = self.queue.cancel(old);
+            // Keep an in-flight slice for stale-drop accounting via finish_step.
+            if Some(old) != self.active.map(|active| active.job.id) {
+                let _ = self.queue.cancel(old);
+            }
         }
         let version = self.queue.scope_min_version(scope);
         match self.enqueue_phase_job(phase, frame, version) {
@@ -1408,10 +1655,16 @@ impl FrameScheduler {
     /// returns the new epoch. Old external jobs become stale and are never
     /// dispatched; capacity is reclaimed lazily/with bounded purge.
     pub(super) fn bump_epoch(&mut self, frame: u64) -> Result<u64, QueueError> {
+        let active_id = self.active.map(|active| active.job.id);
         for phase in Phase::ALL {
             let index = phase.index();
             if let Some(id) = self.fixed_phase_ids[index].take() {
-                let _ = self.queue.cancel(id);
+                // An in-flight slice is invalidated through the epoch barrier
+                // and stale-dropped by finish_step; cancelling it would make
+                // finish_slice fail and lose the active-slice accounting.
+                if Some(id) != active_id {
+                    let _ = self.queue.cancel(id);
+                }
             }
             self.fixed_phase_due[index] = 0;
         }
@@ -1419,10 +1672,49 @@ impl FrameScheduler {
         let epoch = self.queue.advance_epoch()?;
         let _ = self.queue.purge_stale(64);
         if self.config.seed_fixed_phases {
-            self.ensure_fixed_phases(frame);
+            // If a slice is in flight for this callback frame, re-seed active
+            // lanes from the next frame so an in-callback rules invalidation
+            // cannot make a heavy phase re-run on the immediately next tick.
+            let seed_frame = if active_id.is_some() {
+                frame.saturating_add(1)
+            } else {
+                frame
+            };
+            self.ensure_fixed_phases(seed_frame);
         }
         self.sync_queue_metrics();
         Ok(epoch)
+    }
+
+    /// Activates a fixed phase lane and seeds its job if absent. Returns true
+    /// when the phase has a live job after the call. Activation is sticky
+    /// across epoch bumps/rewinds so rules invalidation cannot silently drop
+    /// a lane the host had enabled.
+    pub(super) fn activate_phase(&mut self, phase: Phase, frame: u64) -> bool {
+        if !self.config.seed_fixed_phases {
+            return false;
+        }
+        let index = phase.index();
+        self.active_phases |= 1u32 << index;
+        self.seed_phase_if_missing(phase, frame);
+        self.fixed_phase_ids[index].is_some()
+    }
+
+    /// Whether `phase` is currently part of the active fixed-phase plan.
+    pub(super) fn phase_active(&self, phase: Phase) -> bool {
+        self.active_phases & (1u32 << phase.index()) != 0
+    }
+
+    /// Current active fixed-phase plan bitmask.
+    pub(super) const fn active_phase_mask(&self) -> u32 {
+        self.active_phases
+    }
+
+    /// Restores a previously activated lane plan (for example across a
+    /// session/rewind scheduler reset). Only valid phase bits are kept; old
+    /// jobs/cursors/epochs are never restored.
+    pub(super) fn restore_phase_mask(&mut self, mask: u32) {
+        self.active_phases |= mask & Self::all_phase_mask();
     }
 
     /// Records a host tick permit outcome for cumulative metrics.
@@ -1537,29 +1829,20 @@ impl FrameScheduler {
             return;
         }
         let mut failed = false;
-        if self.config.seed_strategy_only {
-            let phase = Phase::Strategy;
-            if self.fixed_phase_ids[phase.index()].is_none() {
-                let scope = phase.scope(self.seat_id);
-                let version = self.queue.scope_min_version(scope);
-                if self.enqueue_phase_job(phase, frame, version).is_err() {
-                    failed = true;
-                    self.metrics.fixed_phase_enqueue_failures =
-                        self.metrics.fixed_phase_enqueue_failures.saturating_add(1);
-                }
+        let mask = self.active_phases;
+        for phase in Phase::ALL {
+            if mask & (1u32 << phase.index()) == 0 {
+                continue;
             }
-        } else {
-            for phase in Phase::ALL {
-                if self.fixed_phase_ids[phase.index()].is_some() {
-                    continue;
-                }
-                let scope = phase.scope(self.seat_id);
-                let version = self.queue.scope_min_version(scope);
-                if self.enqueue_phase_job(phase, frame, version).is_err() {
-                    failed = true;
-                    self.metrics.fixed_phase_enqueue_failures =
-                        self.metrics.fixed_phase_enqueue_failures.saturating_add(1);
-                }
+            if self.fixed_phase_ids[phase.index()].is_some() {
+                continue;
+            }
+            let scope = phase.scope(self.seat_id);
+            let version = self.queue.scope_min_version(scope);
+            if self.enqueue_phase_job(phase, frame, version).is_err() {
+                failed = true;
+                self.metrics.fixed_phase_enqueue_failures =
+                    self.metrics.fixed_phase_enqueue_failures.saturating_add(1);
             }
         }
         if !failed {
@@ -1580,6 +1863,7 @@ impl FrameScheduler {
 
     fn seed_phase_if_missing(&mut self, phase: Phase, frame: u64) {
         let index = phase.index();
+        self.active_phases |= 1u32 << index;
         if self.fixed_phase_ids[index].is_some() {
             return;
         }
@@ -1620,6 +1904,62 @@ impl FrameScheduler {
 thread_local! {
     static HOST_SCHEDULER: RefCell<Option<FrameScheduler>> = RefCell::new(None);
     static HOST_SESSION: Cell<u64> = const { Cell::new(0) };
+    static RENDER_DEDUP: RefCell<FrameDedup> = RefCell::new(FrameDedup::new());
+}
+
+/// Result of the Copilot render dedup gate for one (session, seat, sim frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameDedupDecision {
+    /// First render/policy callback for this session+seat+sim frame: run.
+    Run,
+    /// Same session+seat+sim frame already handled: skip policy/dispatch work.
+    Duplicate,
+    /// Sim frame moved backwards: caller must rewind/invalidate stale state and
+    /// then run this frame (the gate already recorded the new frame).
+    Rewind,
+}
+
+/// Deterministic admission gate for callbacks that can repeat within one
+/// simulation frame (Copilot render). Bot tick uses every=1 and never needs
+/// dedup; Copilot calls this before policy work so repeated renders in the
+/// same sim frame do not re-plan or re-issue orders. Events and player
+/// cancellation bypass this gate and remain immediate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct FrameDedup {
+    last: Option<(u64, i64, u64)>,
+}
+
+impl FrameDedup {
+    /// Fresh gate with no observed frame.
+    pub(super) const fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Admits at most one callback per (session, seat, sim_frame).
+    pub(super) fn admit(&mut self, session: u64, seat_id: i64, sim_frame: u64) -> FrameDedupDecision {
+        match self.last {
+            Some((s, seat, frame)) if s == session && seat == seat_id => {
+                if sim_frame > frame {
+                    self.last = Some((session, seat_id, sim_frame));
+                    FrameDedupDecision::Run
+                } else if sim_frame == frame {
+                    FrameDedupDecision::Duplicate
+                } else {
+                    self.last = Some((session, seat_id, sim_frame));
+                    FrameDedupDecision::Rewind
+                }
+            }
+            _ => {
+                self.last = Some((session, seat_id, sim_frame));
+                FrameDedupDecision::Run
+            }
+        }
+    }
+
+    /// Clears the last admitted frame (new match/session/rewind).
+    pub(super) fn reset(&mut self) {
+        self.last = None;
+    }
 }
 
 /// Outcome recorded by a `Permit` returned from `begin`.
@@ -1737,6 +2077,11 @@ pub(super) fn begin(seat_id: i64, session: u64, now: u64) -> Option<Permit> {
 /// jobs in place (keeping the callback window alive). Between callbacks it
 /// drops the scheduler so the next tick starts from a clean state.
 pub(super) fn invalidate() {
+    RENDER_DEDUP.with(|gate| {
+        if let Ok(mut gate) = gate.try_borrow_mut() {
+            gate.reset();
+        }
+    });
     HOST_SCHEDULER.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return;
@@ -1798,6 +2143,68 @@ pub(super) fn host_begin_tick(frame: u64, seat_id: i64) -> Option<HostTickGuard>
     }
 }
 
+/// Production per-sim-frame entry for `shared/host.rs::tick`.
+///
+/// Opens one real-meter `Tick` callback and returns an RAII guard that ends it
+/// on every early return. Creates the lightweight host scheduler eagerly with
+/// P0 (Receipts/Revocation/Safety) + Strategy lanes; P1/P2 lanes activate
+/// lazily on first `host_next_phase_slice*`/`host_activate_phase` call.
+/// Resets the scheduler on session change or frame rewind so no job, cursor,
+/// budget escrow or admission state leaks across matches/save-loads.
+pub(super) fn host_frame_begin(seat_id: i64, session: u64, frame: u64) -> Option<HostTickGuard> {
+    let meter = HostBudgetMeter::new();
+    host_frame_begin_with_meter(seat_id, session, frame, &meter)
+}
+
+/// Shared implementation of `host_frame_begin` over any `BudgetMeter` so
+/// adapter tests can drive the production frame lifecycle deterministically
+/// without invoking guest imports.
+pub(super) fn host_frame_begin_with_meter<M: BudgetMeter + ?Sized>(
+    seat_id: i64,
+    session: u64,
+    frame: u64,
+    meter: &M,
+) -> Option<HostTickGuard> {
+    HOST_SCHEDULER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let session_changed = HOST_SESSION.get() != session;
+        let rewound = guard
+            .as_ref()
+            .and_then(FrameScheduler::last_frame)
+            .is_some_and(|last| frame < last);
+        let previous_plan = guard.as_ref().map(FrameScheduler::active_phase_mask);
+        if guard.is_none() || session_changed || rewound {
+            *guard = Some(FrameScheduler::host_default(seat_id).ok()?);
+            HOST_SESSION.set(session);
+            if let (Some(scheduler), Some(mask)) = (guard.as_mut(), previous_plan) {
+                scheduler.restore_phase_mask(mask);
+            }
+        }
+        let scheduler = guard.as_mut()?;
+        if scheduler.window().is_some() {
+            // Recover from a leaked prior permit without skipping this frame.
+            let _ = scheduler.end_callback();
+        }
+        scheduler
+            .begin_callback(CallbackRole::Tick, frame, seat_id, meter)
+            .ok()?;
+        Some(HostTickGuard { ended: false })
+    })
+}
+
+/// Copilot render dedup helper: admits one policy run per session+seat+sim
+/// frame. `Duplicate` means skip policy/order work for this render; `Rewind`
+/// means reset stale adapter state and then run this frame. Events and player
+/// cancellation must still be processed outside this gate.
+pub(super) fn host_render_admit(session: u64, seat_id: i64, sim_frame: u64) -> FrameDedupDecision {
+    RENDER_DEDUP.with(|gate| gate.borrow_mut().admit(session, seat_id, sim_frame))
+}
+
+/// Clears the render dedup gate (new match/session/manual reset).
+pub(super) fn host_render_dedup_reset() {
+    RENDER_DEDUP.with(|gate| gate.borrow_mut().reset());
+}
+
 /// Runs specific due phases through `executor`, charging estimated or reported
 /// actual cost, and returns the number of slices finished. The executor must
 /// not call back into the host scheduler thread-local (borrow is held).
@@ -1822,6 +2229,50 @@ pub(super) fn host_next_phase_slice(phase: Phase) -> Option<FrameSlice> {
         })
         .ok()
         .flatten()
+}
+
+/// Like `host_next_phase_slice`, but overrides the worst-case planning
+/// estimate for this slice (host admission derived from `host_planning_available`).
+pub(super) fn host_next_phase_slice_with_estimate(
+    phase: Phase,
+    estimate: Option<u64>,
+) -> Option<FrameSlice> {
+    HOST_SCHEDULER
+        .try_with(|cell| {
+            let mut guard = cell.try_borrow_mut().ok()?;
+            guard
+                .as_mut()?
+                .next_phase_slice_with_estimate(phase, estimate)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Fair due-slice dispatch across all active fixed phases (aging + wait +
+/// priority + deterministic lane/sequence tie-break). Bounded to active phase
+/// handles; never scans external jobs. Returns `None` when no active phase is
+/// due or admission is denied.
+pub(super) fn host_next_due_slice() -> Option<FrameSlice> {
+    HOST_SCHEDULER
+        .try_with(|cell| {
+            let mut guard = cell.try_borrow_mut().ok()?;
+            guard.as_mut()?.next_due_slice()
+        })
+        .ok()
+        .flatten()
+}
+
+/// Activates a fixed phase lane (sticky across epoch bumps). Returns true if
+/// the phase now has a live job. Cheap after first call.
+pub(super) fn host_activate_phase(phase: Phase, frame: u64) -> bool {
+    HOST_SCHEDULER
+        .try_with(|cell| {
+            let mut guard = cell.try_borrow_mut().ok()?;
+            Some(guard.as_mut()?.activate_phase(phase, frame))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// Convenience wrapper for the heavy Strategy phase.
@@ -1858,6 +2309,28 @@ pub(super) fn host_finish_slice_with_resume(
             .as_mut()
             .ok_or(FrameSchedulerError::NoActiveCallback)?;
         scheduler.finish_slice_with_resume(result, resume, decisions, actual_cost)
+    })
+}
+
+/// Finishes the active host slice from a `SliceDecision`, defaulting actual
+/// cost to the reserved estimate when the executor did not measure ops.
+pub(super) fn host_finish_slice_decision(
+    decision: SliceDecision,
+) -> Result<FinishStatus, FrameSchedulerError> {
+    HOST_SCHEDULER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let scheduler = guard
+            .as_mut()
+            .ok_or(FrameSchedulerError::NoActiveCallback)?;
+        let actual_cost = decision
+            .actual_cost
+            .unwrap_or(scheduler.active_slice().map_or(0, |slice| slice.job.estimate));
+        scheduler.finish_slice_with_resume(
+            decision.result,
+            decision.resume,
+            decision.decisions,
+            actual_cost,
+        )
     })
 }
 
@@ -2013,6 +2486,7 @@ pub(super) fn host_reset() {
     HOST_SCHEDULER.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    RENDER_DEDUP.with(|gate| gate.borrow_mut().reset());
 }
 
 #[cfg(test)]
@@ -2064,16 +2538,27 @@ mod tests {
     #[test]
     fn phase_table_matches_priority_cadence_and_stagger() {
         assert_eq!(Phase::ALL.len(), Phase::COUNT);
-        let p0_units: u32 = [Phase::Receipts, Phase::Revocation, Phase::Safety]
-            .into_iter()
-            .map(Phase::slice_units)
-            .sum();
-        assert_eq!(p0_units, 10);
+        assert_eq!(Phase::COUNT, 18);
+        let p0_units: u32 = [
+            Phase::Events,
+            Phase::Receipts,
+            Phase::Revocation,
+            Phase::Safety,
+        ]
+        .into_iter()
+        .map(Phase::slice_units)
+        .sum();
+        assert_eq!(p0_units, 14);
         assert_eq!(
             Phase::ALL.into_iter().map(Phase::slice_units).sum::<u32>(),
-            76
+            98
         );
-        for phase in [Phase::Receipts, Phase::Revocation, Phase::Safety] {
+        for phase in [
+            Phase::Events,
+            Phase::Receipts,
+            Phase::Revocation,
+            Phase::Safety,
+        ] {
             assert_eq!(phase.priority(), Priority::P0);
             assert_eq!(phase.period(), 1);
             assert_eq!(phase.stagger(42), 0);
@@ -2084,17 +2569,30 @@ mod tests {
         }
         for phase in [
             Phase::Projection,
-            Phase::Economy,
+            Phase::Opening,
             Phase::Production,
+            Phase::Mining,
             Phase::ActiveFront,
         ] {
             assert_eq!(phase.priority(), Priority::P1);
         }
         assert_eq!(Phase::Projection.period(), 1);
-        for phase in [Phase::Economy, Phase::Production, Phase::ActiveFront] {
+        for phase in [
+            Phase::Opening,
+            Phase::Production,
+            Phase::Mining,
+            Phase::ActiveFront,
+        ] {
             assert!(phase.period() > 1);
         }
-        for phase in [Phase::Specialist, Phase::Group, Phase::Service] {
+        for phase in [
+            Phase::Economy,
+            Phase::Auxiliary,
+            Phase::Specialist,
+            Phase::Group,
+            Phase::Front,
+            Phase::Service,
+        ] {
             assert_eq!(phase.priority(), Priority::P2);
             assert!(phase.period() > 1);
         }
@@ -2300,7 +2798,12 @@ mod tests {
             }
             assert!(slices > 0);
             assert!(units <= 100);
-            for phase in [Phase::Receipts, Phase::Revocation, Phase::Safety] {
+            for phase in [
+                Phase::Events,
+                Phase::Receipts,
+                Phase::Revocation,
+                Phase::Safety,
+            ] {
                 assert!(
                     seen_phases.contains(&phase),
                     "frame {frame} missing P0 phase {phase:?}"
@@ -2320,6 +2823,7 @@ mod tests {
         }
 
         for phase in [
+            Phase::Events,
             Phase::Receipts,
             Phase::Revocation,
             Phase::Safety,
@@ -2328,11 +2832,15 @@ mod tests {
             assert_eq!(counts[phase.index()], FRAMES, "{phase:?}");
         }
         for phase in [
+            Phase::Opening,
             Phase::Economy,
             Phase::Production,
+            Phase::Mining,
             Phase::ActiveFront,
+            Phase::Auxiliary,
             Phase::Specialist,
             Phase::Group,
+            Phase::Front,
             Phase::Service,
             Phase::Strategy,
             Phase::Backfill,
@@ -3494,27 +4002,34 @@ mod tests {
     }
 
     #[test]
-    fn host_lightweight_mode_seeds_strategy_only_and_lazily_seeds_direct_phases() {
+    fn host_lightweight_mode_seeds_p0_plus_strategy_and_lazily_activates_other_lanes() {
         let seat = 7i64;
         let first_due = Phase::Strategy.due_at_or_after(0, seat);
         let mut scheduler = FrameScheduler::host_default(seat).unwrap();
-        assert!(scheduler.config().seed_strategy_only);
+        assert!(scheduler.config().lazy_host_phases);
         let meter = FakeMeter(500_000);
         scheduler
             .begin_callback(CallbackRole::Tick, first_due, seat, &meter)
             .unwrap();
-        assert_eq!(scheduler.ready_len(), 1);
-        assert_eq!(scheduler.queue_depth(), 1);
+        // Eager production lanes: P0 receipts/revocation/safety + Strategy.
+        assert_eq!(scheduler.ready_len(), 4);
+        assert_eq!(scheduler.queue_depth(), 4);
         assert!(scheduler.phase_job(Phase::Strategy).is_some());
-        assert!(scheduler.phase_job(Phase::Receipts).is_none());
+        assert!(scheduler.phase_job(Phase::Receipts).is_some());
+        assert!(scheduler.phase_job(Phase::Revocation).is_some());
+        assert!(scheduler.phase_job(Phase::Safety).is_some());
+        assert!(scheduler.phase_job(Phase::Events).is_none());
+        assert!(scheduler.phase_job(Phase::Opening).is_none());
+        assert!(!scheduler.phase_active(Phase::Events));
+        assert!(scheduler.phase_active(Phase::Strategy));
 
-        // A direct non-Strategy request lazily seeds just that phase and
-        // dispatches it without scanning Strategy or other phases.
+        // Direct receipt request claims its due fixed job and persists the
+        // continuation cursor; Strategy stays queued and untouched.
         let receipt = scheduler.next_phase_slice(Phase::Receipts).unwrap();
         assert_eq!(receipt.phase, Some(Phase::Receipts));
         assert_eq!(receipt.job.cursor, WorkCursor::START);
-        assert_eq!(scheduler.ready_len(), 1);
-        assert_eq!(scheduler.queue_depth(), 2);
+        assert_eq!(scheduler.ready_len(), 3);
+        assert_eq!(scheduler.queue_depth(), 4);
         let cursor = WorkCursor::new(1, 3, 9);
         let receipt_estimate = receipt.job.estimate;
         assert_eq!(
@@ -3541,31 +4056,35 @@ mod tests {
             FinishStatus::Requeued
         );
         assert!(scheduler.next_phase_slice(Phase::Strategy).is_none());
+        assert_eq!(
+            scheduler.phase_job(Phase::Strategy).unwrap().due,
+            first_due + Phase::Strategy.period()
+        );
         let cb = scheduler.end_callback().unwrap();
         assert_eq!(cb.slices, 2);
         assert_eq!(cb.processed_units, 10);
         assert_eq!(cb.decisions, 5);
         assert_eq!(cb.requeued, 2);
-        assert_eq!(cb.ready_after, 2);
+        assert_eq!(cb.ready_after, 4);
 
-        // Next callback reuses cached seeding (no re-seed of missing phases).
+        // Next callback reuses cached seeding; an unfinished direct slice is
+        // safely auto-requeued for the next frame.
         scheduler
             .begin_callback(CallbackRole::Tick, first_due + 1, seat, &meter)
             .unwrap();
-        assert_eq!(scheduler.ready_len(), 2);
-        assert!(scheduler.phase_job(Phase::Safety).is_none());
+        assert_eq!(scheduler.ready_len(), 4);
         let safety = scheduler.next_phase_slice(Phase::Safety).unwrap();
         assert_eq!(safety.phase, Some(Phase::Safety));
-        assert_eq!(
-            scheduler.phase_job(Phase::Safety).unwrap().due,
-            first_due + 1
-        );
         let cb = scheduler.end_callback().unwrap();
         assert_eq!(cb.unfinished_slices, 1);
         assert_eq!(cb.retried, 1);
         assert_eq!(cb.parked_after, 0);
 
-        // Bumping epoch clears lazily seeded phases and re-seeds Strategy only.
+        // A lazily activated lane joins the plan and survives epoch bumps
+        // (rules/session invalidation) instead of being silently dropped.
+        assert!(scheduler.activate_phase(Phase::Opening, first_due + 2));
+        assert!(scheduler.phase_job(Phase::Opening).is_some());
+        assert!(scheduler.phase_active(Phase::Opening));
         let new_epoch = scheduler.bump_epoch(first_due + 2).unwrap();
         assert_eq!(new_epoch, 1);
         assert!(scheduler.phase_job(Phase::Strategy).is_some());
@@ -3573,12 +4092,23 @@ mod tests {
             scheduler.phase_job(Phase::Strategy).unwrap().epoch,
             new_epoch
         );
-        assert!(scheduler.phase_job(Phase::Receipts).is_none());
-        assert!(scheduler.phase_job(Phase::Safety).is_none());
-        assert_eq!(scheduler.queue_depth(), 1);
+        for phase in [
+            Phase::Receipts,
+            Phase::Revocation,
+            Phase::Safety,
+            Phase::Strategy,
+            Phase::Opening,
+        ] {
+            let job = scheduler
+                .phase_job(phase)
+                .unwrap_or_else(|| panic!("{phase:?} must be reseeded after epoch bump"));
+            assert_eq!(job.epoch, new_epoch);
+        }
+        assert!(scheduler.phase_job(Phase::Events).is_none());
+        assert!(scheduler.phase_job(Phase::Front).is_none());
+        assert_eq!(scheduler.queue_depth(), 5);
         host_reset();
     }
-
     #[test]
     fn host_next_phase_slice_and_strategy_alias_use_thread_local_scheduler() {
         host_reset();
@@ -3658,5 +4188,379 @@ mod tests {
                 .is_ok(),
             true
         );
+    }
+
+    #[test]
+    fn host_due_scheduler_is_fair_over_20k_external_jobs_under_variable_budgets() {
+        let seat = 14i64;
+        let mut scheduler = FrameScheduler::new(
+            seat,
+            FrameSchedulerConfig {
+                lazy_host_phases: true,
+                aging_interval: 8,
+                ..FrameSchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        // 20k external actuator jobs share the queue; due fixed-phase dispatch
+        // must not scan them and must not starve active lanes.
+        for index in 0..20_000usize {
+            scheduler
+                .enqueue_work(
+                    0,
+                    LaneId((index % 16) as u16 + 40),
+                    ScopeId(index as u64 + 1),
+                    Priority::from_index(index % 4).unwrap(),
+                    0,
+                    1,
+                    None,
+                    0,
+                )
+                .unwrap();
+        }
+        let activated = [
+            Phase::Projection,
+            Phase::Opening,
+            Phase::Mining,
+            Phase::ActiveFront,
+            Phase::Economy,
+            Phase::Auxiliary,
+            Phase::Front,
+        ];
+        for phase in activated {
+            assert!(scheduler.activate_phase(phase, 0));
+        }
+        let active_phase_count = 4 + activated.len(); // eager P0x3 + Strategy + lazy lanes
+        let meter = CallbackBudget::new(500_000);
+        let budgets = [500_000u64, 250_000, 100_000, 400_000];
+        let mut counts = [0u64; Phase::COUNT];
+        let frames = 96u64;
+        let mut max_frame_probes = 0u64;
+        for frame in 0..frames {
+            let budget = budgets[(frame as usize) % budgets.len()];
+            meter.set(budget);
+            scheduler
+                .begin_callback(CallbackRole::Tick, frame, seat, &meter)
+                .unwrap();
+            let mut slices = 0u64;
+            while let Some(slice) = scheduler.next_due_slice() {
+                let phase = slice.phase.expect("fixed phase");
+                counts[phase.index()] += 1;
+                slices += 1;
+                assert!(slices <= 64, "frame {frame} runaway due loop");
+                scheduler
+                    .finish_slice(
+                        StepResult::Progress(WorkCursor::new(
+                            0,
+                            counts[phase.index()] as u32,
+                            frame,
+                        )),
+                        1,
+                        slice.job.estimate,
+                    )
+                    .unwrap();
+            }
+            let cb = scheduler.end_callback().unwrap();
+            assert_eq!(cb.slices, slices);
+            assert_eq!(cb.violations, 0);
+            assert!(
+                cb.scheduler_probes < 10_000,
+                "frame {frame} scheduler probes {}",
+                cb.scheduler_probes
+            );
+            max_frame_probes = max_frame_probes.max(cb.scheduler_probes);
+        }
+        assert!(max_frame_probes > 0 && max_frame_probes < 1_000);
+        assert_eq!(
+            scheduler.queue_stats().active_jobs,
+            20_000 + active_phase_count
+        );
+        for phase in Phase::ALL {
+            if scheduler.phase_active(phase) {
+                assert!(counts[phase.index()] > 0, "{phase:?} starved");
+            } else {
+                assert_eq!(counts[phase.index()], 0);
+            }
+        }
+        // Strategy is P3 and due only every 15 frames, yet aging over a 20k
+        // backlog under oscillating budgets guarantees it still runs.
+        assert!(counts[Phase::Strategy.index()] >= 2);
+        assert!(
+            scheduler.metrics().phase_max_wait_age[Phase::Strategy.index()] <= frames
+        );
+        assert!(scheduler.metrics().scheduler_probes > 0);
+    }
+
+    #[test]
+    fn phase_admission_estimate_override_reserves_and_restores_default() {
+        let seat = 9i64;
+        let due = Phase::Strategy.due_at_or_after(0, seat);
+        let mut scheduler = FrameScheduler::host_default(seat).unwrap();
+        let meter = CallbackBudget::new(500_000);
+        scheduler
+            .begin_callback(CallbackRole::Tick, due, seat, &meter)
+            .unwrap();
+        assert_eq!(scheduler.phase_estimate(Phase::Strategy), 13_000);
+        // Host admission derives a 400k worst-case bound from the callback.
+        let heavy = scheduler
+            .next_phase_slice_with_estimate(Phase::Strategy, Some(400_000))
+            .unwrap();
+        assert_eq!(heavy.phase, Some(Phase::Strategy));
+        assert_eq!(heavy.job.estimate, 400_000);
+        assert_eq!(scheduler.window().unwrap().planning_available(), 0);
+        assert_eq!(
+            scheduler
+                .finish_slice(StepResult::Done, 7, 360_000)
+                .unwrap(),
+            FinishStatus::Requeued
+        );
+        let cb = scheduler.end_callback().unwrap();
+        assert_eq!(cb.scheduler_probes, 1);
+        assert_eq!(cb.planning_spent, 360_000);
+        assert_eq!(cb.budget_remaining, 140_000);
+        assert_eq!(cb.violations, 0);
+        let job = scheduler.phase_job(Phase::Strategy).unwrap();
+        assert_eq!(job.estimate, 13_000);
+        assert_eq!(job.due, due + Phase::Strategy.period());
+
+        // Lower budget: oversized admission is denied without losing the job,
+        // the default estimate is restored, and the normal request fits.
+        let low = due + Phase::Strategy.period();
+        meter.set(200_000);
+        scheduler
+            .begin_callback(CallbackRole::Tick, low, seat, &meter)
+            .unwrap();
+        assert_eq!(scheduler.window().unwrap().planning_available(), 160_000);
+        assert!(
+            scheduler
+                .next_phase_slice_with_estimate(Phase::Strategy, Some(380_000))
+                .is_none()
+        );
+        assert_eq!(scheduler.phase_job(Phase::Strategy).unwrap().estimate, 13_000);
+        assert_eq!(scheduler.queue_stats().budget_denials, 1);
+        assert_eq!(
+            scheduler.metrics().phase_deferrals[Phase::Strategy.index()],
+            1
+        );
+        let ok = scheduler.next_phase_slice(Phase::Strategy).unwrap();
+        assert_eq!(ok.job.estimate, 13_000);
+        assert_eq!(
+            scheduler
+                .finish_slice(StepResult::Done, 0, 13_000)
+                .unwrap(),
+            FinishStatus::Requeued
+        );
+        let cb = scheduler.end_callback().unwrap();
+        assert_eq!(cb.planning_spent, 13_000);
+        assert_eq!(cb.budget_remaining, 187_000);
+        assert_eq!(cb.violations, 0);
+    }
+
+    #[test]
+    fn render_dedup_admits_once_per_session_seat_sim_frame() {
+        let mut dedup = FrameDedup::new();
+        assert_eq!(dedup.admit(100, 7, 5), FrameDedupDecision::Run);
+        assert_eq!(dedup.admit(100, 7, 5), FrameDedupDecision::Duplicate);
+        assert_eq!(dedup.admit(100, 7, 5), FrameDedupDecision::Duplicate);
+        assert_eq!(dedup.admit(100, 7, 6), FrameDedupDecision::Run);
+        // Seat change within the same session is independent policy work.
+        assert_eq!(dedup.admit(100, 8, 6), FrameDedupDecision::Run);
+        // Rewind is reported once, then the same frame is deduped.
+        assert_eq!(dedup.admit(100, 8, 2), FrameDedupDecision::Rewind);
+        assert_eq!(dedup.admit(100, 8, 2), FrameDedupDecision::Duplicate);
+        // New session starts fresh.
+        assert_eq!(dedup.admit(101, 8, 2), FrameDedupDecision::Run);
+        dedup.reset();
+        assert_eq!(dedup.admit(101, 8, 2), FrameDedupDecision::Run);
+
+        host_reset();
+        assert_eq!(host_render_admit(5, 3, 40), FrameDedupDecision::Run);
+        assert_eq!(
+            host_render_admit(5, 3, 40),
+            FrameDedupDecision::Duplicate
+        );
+        assert_eq!(host_render_admit(5, 3, 41), FrameDedupDecision::Run);
+        assert_eq!(host_render_admit(5, 3, 39), FrameDedupDecision::Rewind);
+        host_render_dedup_reset();
+        assert_eq!(host_render_admit(5, 3, 39), FrameDedupDecision::Run);
+        assert_eq!(
+            host_render_admit(5, 3, 39),
+            FrameDedupDecision::Duplicate
+        );
+        // host::invalidate() (rules/session/rewind) clears the gate too.
+        invalidate();
+        assert_eq!(host_render_admit(5, 3, 39), FrameDedupDecision::Run);
+        host_reset();
+    }
+
+    #[test]
+    fn host_frame_lifecycle_resets_on_session_and_rewind() {
+        host_reset();
+        let seat = 7i64;
+        let meter = FakeMeter(500_000);
+        {
+            let _guard = host_frame_begin_with_meter(seat, 100, 0, &meter).unwrap();
+            assert_eq!(host_planning_available(), Some(400_000));
+            assert_eq!(host_queue_stats().unwrap().active_jobs, 4);
+            assert_eq!(host_queue_stats().unwrap().ready_jobs, 4);
+            let slice = host_next_due_slice().unwrap();
+            assert_eq!(slice.phase, Some(Phase::Receipts));
+            host_finish_slice_decision(SliceDecision::done(1).with_actual_cost(500))
+                .unwrap();
+            // P0 lanes remain due every sim frame; Strategy only on cadence.
+            assert_eq!(
+                host_next_due_slice().unwrap().phase,
+                Some(Phase::Revocation)
+            );
+        }
+        let cb = host_last_callback().unwrap();
+        assert_eq!(cb.frame, 0);
+        assert_eq!(cb.slices, 1);
+        assert_eq!(cb.unfinished_slices, 1);
+        assert_eq!(cb.retried, 1);
+        assert!(host_planning_available().is_none());
+
+        // Lazy activation and same-session rewind: rewinding frame 0 resets the
+        // scheduler so no stale job/cursor/admission leaks into the new run.
+        {
+            let _guard = host_frame_begin_with_meter(seat, 100, 1, &meter).unwrap();
+            assert!(host_activate_phase(Phase::Opening, 1));
+            assert_eq!(host_queue_stats().unwrap().active_jobs, 5);
+        }
+        {
+            let _guard = host_frame_begin_with_meter(seat, 100, 0, &meter).unwrap();
+            assert_eq!(host_queue_stats().unwrap().epoch, 0);
+            // Static lane activation survives the reset; job state does not.
+            assert_eq!(host_queue_stats().unwrap().active_jobs, 5);
+            assert!(host_metrics().is_some());
+        }
+        assert_eq!(host_last_callback().unwrap().frame, 0);
+
+        // Session change creates a fresh scheduler (no old tasks) while
+        // keeping the activated lane plan.
+        {
+            let _guard = host_frame_begin_with_meter(seat, 101, 0, &meter).unwrap();
+            assert_eq!(host_metrics().unwrap().callbacks, 1);
+            assert_eq!(host_queue_stats().unwrap().active_jobs, 5);
+            assert_eq!(host_queue_stats().unwrap().epoch, 0);
+            assert_eq!(host_last_callback(), None);
+            let opening = host_next_phase_slice(Phase::Opening);
+            let _ = opening;
+        }
+        assert_eq!(host_last_callback().unwrap().frame, 0);
+        host_reset();
+        assert!(host_metrics().is_none());
+    }
+
+    #[test]
+    fn production_host_loop_runs_strategy_on_cadence_and_projection_off_frame() {
+        host_reset();
+        let seat = 7i64;
+        let meter = CallbackBudget::new(500_000);
+        let frames = 50u64;
+        let strategy_due: Vec<u64> = (0..)
+            .map(|k| Phase::Strategy.due_at_or_after(0, seat) + k * Phase::Strategy.period())
+            .take_while(|f| *f < frames)
+            .collect();
+        assert!(strategy_due.len() >= 3);
+        let mut heavy_frames = Vec::new();
+        let mut projection_frames = Vec::new();
+        for frame in 0..frames {
+            // Some off-frame callbacks have a tighter budget; reserves and the
+            // work-unit limit scale automatically.
+            let budget = if frame % 7 == 3 && !strategy_due.contains(&frame) {
+                300_000
+            } else {
+                500_000
+            };
+            meter.set(budget);
+            {
+                let _guard = host_frame_begin_with_meter(seat, 77, frame, &meter).unwrap();
+                let strategy = match host_planning_available() {
+                    Some(avail) if avail >= 350_000 => {
+                        host_next_phase_slice_with_estimate(Phase::Strategy, Some(avail))
+                    }
+                    _ => None,
+                };
+                if let Some(slice) = strategy {
+                    assert_eq!(slice.phase, Some(Phase::Strategy));
+                    let cost = 300_000.min(slice.job.estimate);
+                    assert_eq!(
+                        host_finish_slice(StepResult::Done, 3, cost).unwrap(),
+                        FinishStatus::Requeued
+                    );
+                    heavy_frames.push(frame);
+                } else if let Some(slice) =
+                    host_next_phase_slice_with_estimate(Phase::Projection, Some(20_000))
+                {
+                    assert_eq!(slice.phase, Some(Phase::Projection));
+                    assert_eq!(
+                        host_finish_slice(StepResult::Done, 1, 14_000).unwrap(),
+                        FinishStatus::Requeued
+                    );
+                    projection_frames.push(frame);
+                }
+            }
+            let cb = host_last_callback().unwrap();
+            assert_eq!(cb.frame, frame);
+            assert_eq!(cb.violations, 0, "frame {frame} budget {budget}");
+            // Projection joins the plan lazily on its first request.
+            let expected_active = if projection_frames.is_empty() { 4 } else { 5 };
+            assert_eq!(host_queue_stats().unwrap().active_jobs, expected_active);
+            assert!(
+                !(heavy_frames.contains(&frame) && projection_frames.contains(&frame)),
+                "frame {frame} ran both Strategy and off-frame Projection"
+            );
+        }
+        assert_eq!(heavy_frames, strategy_due);
+        let expected_projection: Vec<u64> = (0..frames)
+            .filter(|frame| !strategy_due.contains(frame))
+            .collect();
+        assert_eq!(projection_frames, expected_projection);
+        assert_eq!(host_metrics().unwrap().phase_dispatches[Phase::Strategy.index()] as usize, strategy_due.len());
+        assert_eq!(host_metrics().unwrap().budget_violations, 0);
+        host_reset();
+    }
+
+    #[test]
+    fn epoch_invalidation_during_heavy_slice_preserves_cadence_and_finishes_cleanly() {
+        let seat = 7i64;
+        let mut scheduler = FrameScheduler::host_default(seat).unwrap();
+        let meter = FakeMeter(500_000);
+        let first_due = Phase::Strategy.due_at_or_after(0, seat);
+        scheduler
+            .begin_callback(CallbackRole::Tick, first_due, seat, &meter)
+            .unwrap();
+        let slice = scheduler.next_phase_slice(Phase::Strategy).unwrap();
+        let old_id = slice.job.id;
+        // In-callback rules invalidation (host::invalidate -> bump_epoch).
+        let epoch = scheduler.bump_epoch(first_due).unwrap();
+        assert_eq!(epoch, 1);
+        let new_job = scheduler.phase_job(Phase::Strategy).unwrap();
+        assert_ne!(new_job.id, old_id);
+        assert_eq!(new_job.epoch, 1);
+        // Active lanes re-seed from the next frame: the heavy phase waits for
+        // its next staggered cadence instead of re-running on the next tick.
+        assert_eq!(new_job.due, first_due + Phase::Strategy.period());
+        let estimate = slice.job.estimate;
+        assert_eq!(
+            scheduler
+                .finish_slice(StepResult::Done, 5, estimate)
+                .unwrap(),
+            FinishStatus::StaleDropped
+        );
+        // The old in-flight slice stale-drops cleanly and never clears the
+        // freshly re-seeded phase job.
+        assert_eq!(scheduler.phase_job(Phase::Strategy).unwrap().id, new_job.id);
+        let cb = scheduler.end_callback().unwrap();
+        assert_eq!(cb.slices, 1);
+        assert_eq!(cb.stale_dropped, 1);
+        assert_eq!(cb.violations, 0);
+        scheduler
+            .begin_callback(CallbackRole::Tick, first_due + 1, seat, &meter)
+            .unwrap();
+        assert!(scheduler.next_phase_slice(Phase::Strategy).is_none());
+        assert_eq!(scheduler.phase_job(Phase::Strategy).unwrap().id, new_job.id);
+        scheduler.end_callback().unwrap();
     }
 }

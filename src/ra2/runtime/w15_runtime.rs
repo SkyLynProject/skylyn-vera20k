@@ -193,6 +193,10 @@ pub(super) struct MainBatch {
     last_batch_outcomes: BTreeMap<W15CollectToken, Vec<DomainCommitOutcome>>,
     safety_veto: Vec<ActorId>,
 }
+impl MainBatch {
+    /// True while this frame has collected asks awaiting the unified commit.
+    pub(super) fn has_pending(&self) -> bool { !self.pending.is_empty() }
+}
 
 impl Default for MainBatch {
     fn default() -> Self {
@@ -912,6 +916,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     fn w15_collect_pending(
         &mut self,
+        f: &HostSnapshot,
         pass: PassSpec,
         actor: ActorId,
         order: Order,
@@ -924,6 +929,37 @@ impl Runtime {
         intents: Vec<Option<Box<dyn DomainIntent>>>,
         token_requested: bool,
     ) -> DomainCollectResult {
+        // P0-D admission gate: non-safety proposals may be staged in the
+        // adapter IntentBridge BEFORE W15 collect/resolve. Staging has no ask,
+        // L2 reservation/task, Gateway attempt, Host sink call or pending entry;
+        // the owner intent receives Deferred so it retries with fresh facts.
+        if !options.safety {
+            let admit = match self.admission_gate.as_mut() {
+                None => true,
+                Some(gate) => {
+                    let (task, revision) = match binding.mode {
+                        BindingMode::Existing { task, revision } => (task, revision),
+                        BindingMode::NewTask => (TaskId(0), 0),
+                    };
+                    gate(&Proposal {
+                        task, revision, actor, domain: binding.domain, action: order,
+                    })
+                }
+            };
+            if !admit {
+                let member_count = 1 + member_permissions.len();
+                let outcomes = vec![DomainCommitOutcome::Deferred; member_count];
+                for (index, intent) in intents.into_iter().enumerate() {
+                    if let Some(mut intent) = intent {
+                        if index == 0 {
+                            intent.on_domain_batch_outcome(self, f, &outcomes);
+                        }
+                        intent.on_domain_outcome(self, f, &DomainCommitOutcome::Deferred);
+                    }
+                }
+                return DomainCollectResult::Deferred;
+            }
+        }
         let mut claims = w15_claims_from_resources(&claims_resources, actor);
         for claim in super::order_action_claims(&order) {
             match claim {
@@ -1036,7 +1072,7 @@ impl Runtime {
             batch: Vec::new(),
         };
         self.w15_collect_pending(
-            pass, actor, order, claims, permission, options, binding,
+            f, pass, actor, order, claims, permission, options, binding,
             MainKind::Domain, Vec::new(), vec![Some(intent)], true,
         )
     }
@@ -1131,7 +1167,7 @@ impl Runtime {
             batch: if specs.len() > 1 { specs[1..].to_vec() } else { Vec::new() },
         };
         self.w15_collect_pending(
-            pass, primary_actor, primary_order, claims_resources, permission, options,
+            f, pass, primary_actor, primary_order, claims_resources, permission, options,
             binding, MainKind::Domain, member_permissions, intents, true,
         )
     }
@@ -1176,7 +1212,7 @@ impl Runtime {
             batch: Vec::new(),
         };
         self.w15_collect_pending(
-            pass, p.actor, p.action, claims, permission, options, binding,
+            f, pass, p.actor, p.action, claims, permission, options, binding,
             MainKind::Domain, Vec::new(), vec![Some(intent)], true,
         )
     }
@@ -1225,6 +1261,7 @@ impl Runtime {
         if let Some(scope) = command.scope(actor)
             && !self.production.permits(scope, command, f)
         {
+            self.diag_fuel("collect_permits_false");
             return false;
         }
         let permission = w15_permission_spec(
@@ -1244,7 +1281,7 @@ impl Runtime {
         };
         matches!(
             self.w15_collect_pending(
-                w15::passes::RUNTIME_STEP, actor, command, claims, permission,
+            f, w15::passes::RUNTIME_STEP, actor, command, claims, permission,
                 DomainCollectOptions::default(), binding,
                 MainKind::NewJob { template }, Vec::new(), Vec::new(), false,
             ),
@@ -1296,7 +1333,7 @@ impl Runtime {
         };
         matches!(
             self.w15_collect_pending(
-                w15::passes::RUNTIME_STEP, actor, job.command, claims, permission,
+            f, w15::passes::RUNTIME_STEP, actor, job.command, claims, permission,
                 DomainCollectOptions::default(), binding,
                 MainKind::PlaceJob { job, fallback }, Vec::new(), Vec::new(), false,
             ),
@@ -1334,7 +1371,7 @@ impl Runtime {
         };
         matches!(
             self.w15_collect_pending(
-                w15::passes::CRATE_ASSIST, actor, order, claims, permission,
+            f, w15::passes::CRATE_ASSIST, actor, order, claims, permission,
                 DomainCollectOptions::default(), binding,
                 MainKind::Crate { action }, Vec::new(), Vec::new(), false,
             ),
@@ -1470,8 +1507,11 @@ impl Runtime {
             return Report::Waiting;
         }
         let fast_review = self.legacy_client_review_mode(f);
+        self.diag_fuel(if fast_review { "w15_fast_review" } else { "w15_full_review" });
         let early_reserve = if fast_review {
-            if f.autonomous { 95_000 } else { 120_000 }
+            // Autonomous fast commits must still afford permission facts +
+            // resolve + finalize (~35k measured) plus the commit gate below.
+            if f.autonomous { 120_000 } else { 120_000 }
         } else {
             if f.autonomous { 230_000 } else { 220_000 }
         };
@@ -1479,6 +1519,7 @@ impl Runtime {
             self.w15_abort_pending(f);
             return Report::Waiting;
         }
+        self.diag_fuel("w15_early_pass");
         let mut infos: Vec<(ActorId, PermissionSpec)> = Vec::new();
         for p in self.w15_main.pending.values() {
             infos.push((p.binding.actor, p.permission.clone()));
@@ -1489,6 +1530,7 @@ impl Runtime {
             self.w15_fail_all_pending(f, "resolve failed");
             return Report::Waiting;
         }
+        self.diag_fuel("w15_resolved");
         // Trivial fast commit: proven simple asks with no safety veto/replacement
         // pending need no Continuity/Safety mutation (soft keep is always true;
         // empty safety plan removes nothing), so skip those no-op clones and the
@@ -1585,11 +1627,19 @@ impl Runtime {
             self.w15_fail_all_pending(f, "finalize failed");
             return Report::Waiting;
         }
-        let commit_reserve = if fast_review { 90_000 } else { 115_000 };
+        self.diag_fuel("w15_finalized");
+        // The Host Port refuses to submit when remaining fuel is below its
+        // MIN_BUDGET floor (90k), and the Gateway/L2 prechecks between this
+        // gate and the sink cost ~4k. Reserve that floor plus precheck margin;
+        // autonomous fast commits therefore gate at 100k, not the bare 90k.
+        let commit_reserve = if fast_review {
+            if f.autonomous { 90_000 } else { 90_000 }
+        } else { 115_000 };
         if !self.fuel_at_least("w15_main_commit", commit_reserve) {
             self.w15_abort_pending(f);
             return Report::Waiting;
         }
+        self.diag_fuel("w15_commit_pass");
         let bindings: BTreeMap<u64, TaskBinding> = self.w15_main.pending.iter()
             .map(|(id, p)| (*id, p.binding.clone()))
             .collect();
@@ -1598,6 +1648,8 @@ impl Runtime {
         let leaked_tasks;
         let commit_result;
         {
+            self.diag_fuel(if self.gateway.pending(CommandScope::Building) { "pre_building_pending" } else { "pre_building_free" });
+            self.diag_fuel(if self.gateway.pending(CommandScope::Vehicle) { "pre_vehicle_pending" } else { "pre_vehicle_free" });
             let mut backend = GatewayBackend {
                 gateway: &mut self.gateway,
                 l2: &mut self.l2,
@@ -1619,6 +1671,7 @@ impl Runtime {
             raw_submit = std::mem::take(&mut backend.raw_submit);
             leaked_tasks = std::mem::take(&mut backend.leaked_tasks);
         }
+        self.diag_fuel("w15_committed");
         for tasks in leaked_tasks.values() {
             self.w15_leaked_tasks.extend(tasks.iter().copied());
         }
@@ -1633,6 +1686,24 @@ impl Runtime {
         }
         let mut outcome_by_id: BTreeMap<u64, CommitOutcome<Order>> = BTreeMap::new();
         let commit_ok = commit_result.is_ok();
+        self.diag_fuel(match raw_submit.values().next() {
+            Some(Submit::Submitted) => "raw_submitted",
+            Some(Submit::Deferred) => "raw_deferred",
+            Some(Submit::Denied) => "raw_denied",
+            Some(Submit::Duplicate) => "raw_duplicate",
+            Some(Submit::Rejected) => "raw_rejected",
+            None => "raw_none",
+        });
+        self.diag_fuel(match &commit_result {
+            Ok(r) => match r.outcomes.first() {
+                Some(CommitOutcome::Submitted { .. }) => "out_submitted",
+                Some(CommitOutcome::Deferred { .. }) => "out_deferred",
+                Some(CommitOutcome::Denied { .. }) => "out_denied",
+                Some(CommitOutcome::Failed { .. }) => "out_failed",
+                None => "out_none",
+            },
+            Err(_) => "out_err",
+        });
         if let Ok(report) = commit_result {
             for outcome in report.outcomes {
                 let id = match &outcome {

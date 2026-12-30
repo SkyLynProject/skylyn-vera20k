@@ -1429,6 +1429,9 @@ struct State {
     epoch: u64,
     delegation: Delegation,
     run: Option<host::Session>,
+    /// Shared logical-intent queue for the active run (staged by host::tick;
+    /// cleared and barrier-invalidated on cancel/rewind).
+    run_intents: Option<host::IntentBridge>,
     suspended: BTreeMap<i64,host::SuspendedOrders>,
     protected: seat::ManualHolds,
     /// AUTH-01/04 exact-incarnation manual holds from real player commands.
@@ -1462,6 +1465,9 @@ impl State {
     fn cancel(&mut self) {
         if let Some(session) = self.run.take() {
             self.suspended.insert(session.viewer,session.suspend());
+        }
+        if let Some(mut intents) = self.run_intents.take() {
+            let _ = intents.invalidate_all();
         }
         self.epoch = self.epoch.saturating_add(1);
     }
@@ -1538,6 +1544,30 @@ fn optional_feed_log_due(now:u64,changed:bool)->bool{changed||now%600<5}
 fn optional_feed_log(house:i64,mask:u32)->Option<String>{
     (mask!=0).then(||format!("skylyn optional feeds unavailable house={house} feeds={} mask={mask:#x}",optional_feed_names(mask)))
 }
+// Event-driven projection hints: resolve only current-generation projection
+// keys (never construct/fake actor incarnations). Missing rows are left to the
+// next legal observation; no event grants authority or invents a key.
+use skylyn::core::projection::{DirtyMask as ProjDirty, InboxEvent as ProjEvent, InboxEventKind as ProjKind};
+fn projection_own_hint(s:&mut crate::host::Session,raw:i64,mask:ProjDirty,at:u64,now:u64)->bool{
+    if let Some(key)=s.projection.own_key_for_native(raw){
+        let _=s.projection.seed_hint(key,mask,at,now);true
+    }else{false}
+}
+fn projection_contact_hint(s:&mut crate::host::Session,raw:i64,mask:ProjDirty,at:u64,now:u64)->bool{
+    if let Some(key)=s.projection.contact_key_for_native(raw){
+        let _=s.projection.seed_hint(key,mask,at,now);true
+    }else{false}
+}
+fn projection_any_hint(s:&mut crate::host::Session,raw:i64,mask:ProjDirty,at:u64,now:u64)->bool{
+    projection_own_hint(s,raw,mask,at,now)||projection_contact_hint(s,raw,mask,at,now)
+}
+fn projection_own_event(s:&mut crate::host::Session,raw:i64,kind:ProjKind,owner:Option<i64>,at:u64,now:u64)->bool{
+    let session=s.projection.session();
+    let Some(key)=s.projection.own_key_for_native(raw) else{return false;};
+    let mut event=ProjEvent::new(at,session,kind,Some(key));
+    if let Some(owner)=owner{event=event.owner(owner);}
+    let _=s.projection.seed_event(event,now);true
+}
 fn product_abandoned(e:&EventRecord){
     let Ok(seat)=client::get(Global,Prop::SeatHouse)else{return;};
     let Ok(at)=u64::try_from(e.frame)else{return;};
@@ -1549,6 +1579,7 @@ fn product_abandoned(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.runtime.factory_product_abandoned(at,product.0);
+            projection_own_hint(s,product.0,ProjDirty::PRODUCTION.union(ProjDirty::IDENTITY),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.factory_product_abandoned(seat,at,product.0);
         }
@@ -1573,6 +1604,7 @@ fn sale_event(e:&EventRecord){
         release_manual_hold(&mut st,seat,fact.object.0);
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.sale_event(at,fact.object.0,fact.object_type,fact.refund,unit);
+            projection_own_hint(s,fact.object.0,ProjDirty::IDENTITY.union(ProjDirty::PRODUCTION),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.sale_event(seat,at,fact.object.0,fact.object_type,fact.refund,unit);
         }
@@ -1590,6 +1622,7 @@ fn production_cancelled_event(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.production_cancelled(at,fact.product.0,fact.product_type,fact.refund,fact.balance_owed);
+            projection_own_hint(s,fact.product.0,ProjDirty::PRODUCTION.union(ProjDirty::IDENTITY),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.production_cancelled(seat,at,fact.product.0,fact.product_type,fact.refund,fact.balance_owed);
         }
@@ -1613,6 +1646,7 @@ fn grinder_refund_event(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.grinder_refund_credited(at,fact.victim.0,fact.victim_type,fact.refund,source);
+            projection_any_hint(s,fact.victim.0,ProjDirty::IDENTITY.union(ProjDirty::PRODUCTION),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.grinder_refund_credited(seat,at,fact.victim.0,fact.victim_type,fact.refund,source);
         }
@@ -1630,6 +1664,7 @@ fn repair_toggled_event(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.repair_toggled(at,fact.building.0,fact.building_type,fact.on,fact.previous);
+            projection_own_hint(s,fact.building.0,ProjDirty::HEALTH.union(ProjDirty::PRODUCTION),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.repair_toggled(seat,at,fact.building.0,fact.building_type,fact.on,fact.previous);
         }
@@ -1647,6 +1682,8 @@ fn engineer_repaired_event(e:&EventRecord){
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.runtime.specialist_repair_effect(at,fact.actor.0,fact.actor_type.0,
                 fact.target.0,fact.target_type.0,fact.target_owner.0,skylyn::ra2::CellKey(fact.cell.0));
+            projection_own_hint(s,fact.actor.0,ProjDirty::COMBAT.union(ProjDirty::IDENTITY),at,now);
+            projection_any_hint(s,fact.target.0,ProjDirty::HEALTH.union(ProjDirty::COMBAT),at,now);
         }
     });
 }
@@ -1672,6 +1709,8 @@ fn errand_effect_event(e:&EventRecord){
         // conservative (the errand never receives false positive credit).
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.specialist_errand_event_typed(at,fact.actor.0,fact.actor_type,fact.target.0,event);
+            projection_own_hint(s,fact.actor.0,ProjDirty::COMBAT.union(ProjDirty::IDENTITY),at,now);
+            projection_any_hint(s,fact.target.0,ProjDirty::HEALTH.union(ProjDirty::COMBAT),at,now);
         }
     });
 }
@@ -1689,6 +1728,7 @@ fn killed(e:&EventRecord){
         release_manual_hold(&mut st,seat,e.subject);
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.runtime.object_killed(at,e.subject);
+            projection_own_event(s,e.subject,ProjKind::Death,Some(seat),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.object_killed(seat,at,e.subject);
         }
@@ -1721,6 +1761,11 @@ fn house_transferred(e:&EventRecord){
         if gained{
             if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
                 s.object_gained(at,object.0);
+                if !projection_own_event(s,object.0,ProjKind::OwnerChanged,Some(seat),at,now){
+                    if let Some(key)=s.projection.contact_key_for_native(object.0){
+                        let _=s.projection.seed_owner_changed(key,seat,at,now);
+                    }
+                }
             }else if let Some(s)=st.suspended.get_mut(&seat){
                 // Suspended runs retain the fact in the lifecycle archive only;
                 // a fresh Runtime receives it as evidence, never old authority.
@@ -1728,6 +1773,11 @@ fn house_transferred(e:&EventRecord){
             }
         }else if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.runtime.object_killed(at,object.0);
+            let new_owner=client::get(Techno(object.0),Prop::Owner).ok().filter(|o|*o!=NO_HANDLE);
+            projection_own_event(s,object.0,ProjKind::OwnerChanged,new_owner,at,now);
+            if let Some(key)=s.projection.own_key_for_native(object.0){
+                let _=s.projection.seed_control_lost(key,at,now);
+            }
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.object_killed(seat,at,object.0);
         }
@@ -1753,6 +1803,12 @@ fn object_birth(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.object_born(at,object.0,producer.map(|p|p.0));
+            if let Some(key)=s.projection.own_key_for_native(object.0){
+                let _=s.projection.seed_birth(key,at,now);
+            }
+            if let Some(p)=producer.map(|p|p.0){
+                projection_own_hint(s,p,ProjDirty::PRODUCTION,at,now);
+            }
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.object_born(seat,at,object.0,producer.map(|p|p.0));
         }
@@ -1772,6 +1828,10 @@ fn object_deployed_event(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.object_deployed(at,raw.0,became.map(|b|b.0),deployed);
+            projection_any_hint(s,raw.0,ProjDirty::IDENTITY.union(ProjDirty::KINEMATICS).union(ProjDirty::AUTHORITY),at,now);
+            if let Some(b)=became.map(|b|b.0){
+                projection_any_hint(s,b,ProjDirty::IDENTITY.union(ProjDirty::KINEMATICS).union(ProjDirty::AUTHORITY),at,now);
+            }
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.object_deployed(seat,at,raw.0,became.map(|b|b.0),deployed);
         }
@@ -1792,6 +1852,8 @@ fn passenger_changed_event(e:&EventRecord){
         if st.last.is_some_and(|last|now<last){return;}
         if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
             s.passenger_changed(at,carrier.0,passenger.0,count,garrison,added);
+            projection_any_hint(s,carrier.0,ProjDirty::IDENTITY.union(ProjDirty::KINEMATICS),at,now);
+            projection_any_hint(s,passenger.0,ProjDirty::IDENTITY.union(ProjDirty::KINEMATICS),at,now);
         }else if let Some(s)=st.suspended.get_mut(&seat){
             s.passenger_changed(seat,at,carrier.0,passenger.0,count,garrison,added);
         }
@@ -1836,6 +1898,11 @@ fn native_command_hint(e:&EventRecord){
                 let actor=st.run.as_ref().filter(|s|s.viewer==seat)
                     .and_then(|s|s.identities.own(e.subject).map(|id|id.id));
                 reserve_manual_hold(&mut st,seat,e.subject,actor);
+                if let Some(s)=st.run.as_mut().filter(|s|s.viewer==seat){
+                    if let Some(key)=s.projection.own_key_for_native(e.subject){
+                        let _=s.projection.seed_manual_hold(key,at,now);
+                    }
+                }
             }
             return;
         }
@@ -1942,6 +2009,19 @@ fn dispatch(e: &EventRecord) {
         } else if let Some(s) = st.suspended.get_mut(&own) {
             s.dispatch_receipt(receipt)
         } else { false };
+        if matched {
+            if let Some(raw) = receipt.product_entity.filter(|raw| *raw > 0) {
+                let key = st.run.as_ref().filter(|s| s.viewer == own)
+                    .and_then(|s| s.projection.own_key_for_native(raw));
+                if let Some(key) = key {
+                    if let Some(s) = st.run.as_mut().filter(|s| s.viewer == own) {
+                        let _ = s.projection.seed_receipt(key,
+                            u64::try_from(receipt.ticket.owner).unwrap_or(0),
+                            receipt.ticket.key, tick, now);
+                    }
+                }
+            }
+        }
         #[cfg(feature = "host-probes")]
         if matched && st.probe_events < 8 {
             st.probe_events += 1;
@@ -2078,6 +2158,8 @@ fn tick() {
                         match_id: 0, session: st.session, seat: me.0,
                         authority_epoch: st.epoch, rule_digest: 0,
                     }),
+                large_roster: Default::default(),
+                pending_own_feed: Vec::new(),
             });
             let suspended = st.suspended.remove(&me.0);
             st.run.as_mut().unwrap().restore(suspended);
@@ -2090,6 +2172,17 @@ fn tick() {
             client::log(&format!("skylyn seat active raw_domains={:?} grant={grant:?}",client::get(me,Prop::ControlDomains)));
         }
         host::tick(&mut st, now);
+        if (1..=8500).contains(&now) && client::budget_left() >= 100_000 {
+            if let Some(run) = st.run.as_ref() {
+                let trace = run.runtime.take_fuel_trace();
+                if !trace.is_empty()
+                    && (trace.contains("plan_enter") || trace.contains("raw_")
+                        || trace.contains("front_pass"))
+                {
+                    client::log(&format!("skylyn fueltrace tick={now} left={} {trace}", client::budget_left()));
+                }
+            }
+        }
         #[cfg(feature = "host-probes")]
         probe::sample(me, now);
     });

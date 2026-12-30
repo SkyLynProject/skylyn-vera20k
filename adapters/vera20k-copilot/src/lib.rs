@@ -7,13 +7,11 @@
 //! admission boundary.
 #[path = "../../shared/host.rs"]
 mod host;
-// The shared host intentionally keeps its `intent_bridge` module private; the
-// Copilot probe declares the same self-contained bridge file for its real
-// manual-move path without modifying shared host code.
-#[path = "../../shared/host/intent_bridge.rs"]
-mod intent_bridge;
+// One shared IntentBridge module instance for the probe and the host run hook
+// (`host::intent_bridge`, re-used from host.rs) so State.run_intents, MoveProbe
+// and host staging share the exact same queue/witness types.
+use host::intent_bridge::{BridgeBudget, BridgeConfig, IntentBridge, StageIntent, StageOutcome};
 use host::Port;
-use intent_bridge::{BridgeBudget, BridgeConfig, IntentBridge, StageIntent, StageOutcome};
 /// Copilot client-read capability boundary. It does not import
 /// standard_player or StandardPlayer-only SDK wrappers. Shared host projection
 /// routes optional standard-seat facts through these functions; Unsupported
@@ -21,10 +19,34 @@ use intent_bridge::{BridgeBudget, BridgeConfig, IntentBridge, StageIntent, Stage
 /// implements the same boundary with the real SDK wrappers; the two roles
 /// share core strategy/runtime but keep separate read/admission paths.
 mod adapter_facts {
-    use vera20k_sdk::{Cell, EventRecord, Find, House, Projectile, Status, Techno, TypeRef};
+    use vera20k_sdk::{Cell, EventRecord, Find, House, Projectile, Prop, Status, Techno, TypeRef};
 
-    pub(crate) fn own_selected(_: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
-    pub(crate) fn own_control_group(_: Techno) -> Result<i64, Status> { Err(Status::Unsupported) }
+    // Lawful client-namespace own-object reads: Host client_reads allows every
+    // `all`/`own`/`seen` property of this player's own objects (RFC 10), and
+    // these ids are answered by the simulation Reader. They are plain
+    // `client_get` calls; no StandardPlayer import, no foreign/hidden read.
+    // Host-target unit tests have no wasm imports (the SDK `client_get`/`get`
+    // externs do not exist there), so non-wasm builds keep the conservative
+    // Unsupported answer; the real guest compiled for wasm32 reads live facts.
+    #[cfg(target_arch = "wasm32")]
+    fn read_own(u: Techno, prop: Prop) -> Result<i64, Status> {
+        vera20k_sdk::client::get(u, prop)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_own(_: Techno, _: Prop) -> Result<i64, Status> { Err(Status::Unsupported) }
+    #[cfg(target_arch = "wasm32")]
+    const LEGAL_OWN_READS: bool = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    const LEGAL_OWN_READS: bool = false;
+    fn boolean(value: i64) -> Result<bool, Status> {
+        match value { 0 => Ok(false), 1 => Ok(true), _ => Err(Status::Unsupported) }
+    }
+    pub(crate) fn own_selected(u: Techno) -> Result<bool, Status> {
+        boolean(read_own(u, Prop::Selected)?)
+    }
+    pub(crate) fn own_control_group(u: Techno) -> Result<i64, Status> {
+        read_own(u, Prop::ControlGroup)
+    }
     pub(crate) fn team_script_member(_: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
     pub(crate) fn team_script_member_available() -> bool { false }
     /// ClientCopilot role: TeamScriptMember is a StandardPlayer-only AI-seat
@@ -101,18 +123,28 @@ mod adapter_facts {
     pub(crate) fn can_hurt_by_available() -> bool { false }
     pub(crate) fn can_fire_at_by(_: Techno, _: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
     pub(crate) fn can_fire_at_by_available() -> bool { false }
-    pub(crate) fn mission_available() -> bool { false }
-    pub(crate) fn mission(_: Techno) -> Result<i64, Status> { Err(Status::Unsupported) }
-    pub(crate) fn target_available() -> bool { false }
-    pub(crate) fn target(_: Techno) -> Result<i64, Status> { Err(Status::Unsupported) }
-    pub(crate) fn destination_available() -> bool { false }
-    pub(crate) fn destination(_: Techno) -> Result<i64, Status> { Err(Status::Unsupported) }
-    pub(crate) fn target_in_range_available() -> bool { false }
-    pub(crate) fn target_in_range(_: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
-    pub(crate) fn can_fire_at_target_available() -> bool { false }
-    pub(crate) fn can_fire_at_target(_: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
-    pub(crate) fn is_deployed_available() -> bool { false }
-    pub(crate) fn is_deployed(_: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
+    // Own-object dynamic facts answered by Host `props.rs` (`Mission`,
+    // `Target`, `Destination`, `TargetInRange`, `CanFireAtTarget`, `Deployed`).
+    // A client seat may read them for its own objects; a foreign/disguised
+    // object is refused by the Host visibility gate, so no hidden state leaks.
+    pub(crate) fn mission_available() -> bool { LEGAL_OWN_READS }
+    pub(crate) fn mission(u: Techno) -> Result<i64, Status> { read_own(u, Prop::Mission) }
+    pub(crate) fn target_available() -> bool { LEGAL_OWN_READS }
+    pub(crate) fn target(u: Techno) -> Result<i64, Status> { read_own(u, Prop::Target) }
+    pub(crate) fn destination_available() -> bool { LEGAL_OWN_READS }
+    pub(crate) fn destination(u: Techno) -> Result<i64, Status> { read_own(u, Prop::Destination) }
+    pub(crate) fn target_in_range_available() -> bool { LEGAL_OWN_READS }
+    pub(crate) fn target_in_range(u: Techno) -> Result<bool, Status> {
+        boolean(read_own(u, Prop::TargetInRange)?)
+    }
+    pub(crate) fn can_fire_at_target_available() -> bool { LEGAL_OWN_READS }
+    pub(crate) fn can_fire_at_target(u: Techno) -> Result<bool, Status> {
+        boolean(read_own(u, Prop::CanFireAtTarget)?)
+    }
+    pub(crate) fn is_deployed_available() -> bool { LEGAL_OWN_READS }
+    pub(crate) fn is_deployed(u: Techno) -> Result<bool, Status> {
+        boolean(read_own(u, Prop::Deployed)?)
+    }
     pub(crate) fn c4_plantable_by_available() -> bool { false }
     pub(crate) fn visible_bomb_attachment_available() -> bool { false }
     pub(crate) fn visible_bomb_attachment(_: Techno) -> Result<bool, Status> { Err(Status::Unsupported) }
@@ -322,11 +354,14 @@ mod adapter_facts {
     pub(crate) fn invulnerability_left(_: Techno) -> Result<u32, Status> {
         Err(Status::Unsupported)
     }
-    pub(crate) fn occupied_reach(_: Techno) -> Result<i64, Status> {
-        Err(Status::Unsupported)
+    // Own-object public observations (Host `props.rs`): the currently selected
+    // weapon index (-1 none) and an occupied building's garrison reach (0 when
+    // not armed/occupied). Foreign reads stay refused by the Host gate.
+    pub(crate) fn occupied_reach(u: Techno) -> Result<i64, Status> {
+        read_own(u, Prop::OccupiedReach)
     }
-    pub(crate) fn active_weapon(_: Techno) -> Result<i64, Status> {
-        Err(Status::Unsupported)
+    pub(crate) fn active_weapon(u: Techno) -> Result<i64, Status> {
+        read_own(u, Prop::ActiveWeapon)
     }
     pub(crate) fn controlled_by_own(_: Techno) -> Result<bool, Status> {
         Err(Status::Unsupported)
@@ -411,10 +446,10 @@ use skylyn::{
             Runtime, seat},
     },
 };
-use std::{cell::RefCell,collections::BTreeMap,rc::Rc};
+use std::{cell::RefCell,collections::{BTreeMap,BTreeSet},rc::Rc};
 use vera20k_sdk::client;
 use vera20k_sdk::client::prelude::*;
-use vera20k_sdk::{Category, Command, CommandIssuer, Event, Find, Op, Order};
+use vera20k_sdk::{Category, Command, CommandIssuer, Event, EventRecord, Find, Op, Order};
 
 const ARM: &str = "SkyLynMoveProbe";
 const CANCEL: &str = "SkyLynCancelProbe";
@@ -424,6 +459,9 @@ const MIN_BUDGET: i32 = 90_000;
 pub(crate) const ADAPTER_TICKETED: bool = false;
 const MAX_SCAN_PAGES: u16 = 16;
 const HOLD: &str = "SkyLynManualHold";
+use host::projection_sync::{
+    DirtyMask as ProjDirty, InboxEvent as ProjEvent, InboxEventKind as ProjKind, InboxPush,
+};
 
 /// Shared-path single-task movement probe. Every authorization, task,
 /// attempt, receipt and recovery decision lives in the shared
@@ -552,6 +590,158 @@ fn gateway_attempt_for(runtime: &Runtime, actor: ActorId, task: TaskId, now: u64
     }
     found
 }
+/// Cancel only local pending logical intents owned by one exact actor in the
+/// shared IntentBridge (manual hold / single-actor player takeover).
+/// `IntentBridge::cancel_actor` never withdraws a native-submitted intent and
+/// never touches another actor or a cohort-subject intent; already-submitted
+/// ticketless attempts remain tracked in Runtime/Gateway/Recovery.
+fn cancel_pending_for_actor(bridge: &mut IntentBridge, actor: ActorId, now: u64,
+    reason: CancelReason) -> usize {
+    bridge.cancel_actor(actor, reason, now).cancelled.len()
+}
+/// Event-driven projection hints: resolve only current-generation keys, never
+/// construct an actor incarnation or grant authority. Missing rows are left to
+/// the next legal observation; overflow marks the projection inbox gap (the
+/// shared seed path isolates the affected actor) and adds an explicit
+/// continuity gap.
+fn note_projection_push(projection: &mut host::projection_sync::ProjectionSync,
+    push: InboxPush, at: u64, now: u64) {
+    if push == InboxPush::OverflowGap {
+        let _ = projection.seed_continuity_gap(at, now);
+    }
+}
+fn projection_own_hint(session: &mut host::Session, raw: i64, mask: ProjDirty,
+    at: u64, now: u64) -> bool {
+    if raw <= NO_HANDLE { return false; }
+    let Some(key) = session.projection.own_key_for_native(raw) else { return false; };
+    let push = session.projection.seed_hint(key, mask, at, now);
+    note_projection_push(&mut session.projection, push, at, now);
+    true
+}
+fn projection_contact_hint(session: &mut host::Session, raw: i64, mask: ProjDirty,
+    at: u64, now: u64) -> bool {
+    if raw <= NO_HANDLE { return false; }
+    let Some(key) = session.projection.contact_key_for_native(raw) else { return false; };
+    let push = session.projection.seed_hint(key, mask, at, now);
+    note_projection_push(&mut session.projection, push, at, now);
+    true
+}
+fn projection_any_hint(session: &mut host::Session, raw: i64, mask: ProjDirty,
+    at: u64, now: u64) -> bool {
+    projection_own_hint(session, raw, mask, at, now)
+        || projection_contact_hint(session, raw, mask, at, now)
+}
+fn projection_own_event(session: &mut host::Session, raw: i64, kind: ProjKind,
+    owner: Option<i64>, at: u64, now: u64) -> bool {
+    if raw <= NO_HANDLE { return false; }
+    let Some(key) = session.projection.own_key_for_native(raw) else { return false; };
+    let session_id = session.projection.session();
+    let mut event = ProjEvent::new(at, session_id, kind, Some(key));
+    if let Some(owner) = owner { event = event.owner(owner); }
+    let push = session.projection.seed_event(event, now);
+    note_projection_push(&mut session.projection, push, at, now);
+    true
+}
+/// Seed the real client SimEvent stream into the active run's per-session
+/// projection inbox. Only events for this viewer house and no-future events
+/// are attributed; every hint resolves an existing current-generation key and
+/// never fabricates an incarnation, authority or hidden fact.
+fn seed_projection_event(session: &mut host::Session, ev: &EventRecord, now: u64) {
+    if ev.house != session.viewer { return; }
+    let Ok(at) = u64::try_from(ev.frame) else { return; };
+    if at > now { return; }
+    let viewer = session.viewer;
+    match ev.kind {
+        Event::COMMANDED => {
+            if ev.subject > NO_HANDLE
+                && client::get(Techno(ev.subject), Prop::Owner) == Ok(viewer)
+            {
+                let mask = ProjDirty::AUTHORITY.union(ProjDirty::COMBAT);
+                if projection_own_hint(session, ev.subject, mask, at, now)
+                    && CommandIssuer::from_id(ev.id) == Some(CommandIssuer::Player)
+                {
+                    if let Some(key) = session.projection.own_key_for_native(ev.subject) {
+                        let push = session.projection.seed_manual_hold(key, at, now);
+                        note_projection_push(&mut session.projection, push, at, now);
+                    }
+                }
+            }
+        }
+        Event::ORDER_REFUSED => {
+            if ev.subject > NO_HANDLE
+                && client::get(Techno(ev.subject), Prop::Owner) == Ok(viewer)
+            {
+                projection_own_hint(session, ev.subject, ProjDirty::AUTHORITY, at, now);
+            }
+        }
+        Event::KILLED => {
+            // Own-seat normalized KILLED carries the victim serial and no
+            // other handle; a dead object is never re-read for its owner.
+            if ev.subject > NO_HANDLE && ev.other == NO_HANDLE {
+                projection_own_event(session, ev.subject, ProjKind::Death, Some(viewer), at, now);
+            }
+        }
+        Event::HOUSE_TRANSFERRED => {
+            if ev.subject > NO_HANDLE && ev.other == NO_HANDLE && (ev.value == 0 || ev.value == 1) {
+                let gained = client::get(Techno(ev.subject), Prop::Owner) == Ok(viewer);
+                if gained {
+                    if !projection_own_event(session, ev.subject, ProjKind::OwnerChanged,
+                        Some(viewer), at, now)
+                    {
+                        if let Some(key) = session.projection.contact_key_for_native(ev.subject) {
+                            let push = session.projection.seed_owner_changed(key, viewer, at, now);
+                            note_projection_push(&mut session.projection, push, at, now);
+                        }
+                    }
+                } else {
+                    let new_owner = client::get(Techno(ev.subject), Prop::Owner).ok()
+                        .filter(|owner| *owner != NO_HANDLE);
+                    if projection_own_event(session, ev.subject, ProjKind::OwnerChanged,
+                        new_owner, at, now)
+                    {
+                        if let Some(key) = session.projection.own_key_for_native(ev.subject) {
+                            let push = session.projection.seed_control_lost(key, at, now);
+                            note_projection_push(&mut session.projection, push, at, now);
+                        }
+                    }
+                }
+            }
+        }
+        Event::BIRTH => {
+            // A new object normally has no row yet; the legal feed creates it.
+            // Seed only when the current generation already maps this native.
+            if let Some(key) = session.projection.own_key_for_native(ev.subject) {
+                let push = session.projection.seed_birth(key, at, now);
+                note_projection_push(&mut session.projection, push, at, now);
+            }
+        }
+        Event::DEPLOYED => {
+            let mask = ProjDirty::IDENTITY.union(ProjDirty::KINEMATICS)
+                .union(ProjDirty::AUTHORITY);
+            if ev.subject > NO_HANDLE { projection_any_hint(session, ev.subject, mask, at, now); }
+            if ev.other > NO_HANDLE { projection_any_hint(session, ev.other, mask, at, now); }
+        }
+        Event::PASSENGER_ADDED | Event::PASSENGER_REMOVED
+        | Event::TRANSPORT_ENTERED | Event::TRANSPORT_EXITED => {
+            let mask = ProjDirty::IDENTITY.union(ProjDirty::KINEMATICS);
+            if ev.subject > NO_HANDLE { projection_any_hint(session, ev.subject, mask, at, now); }
+            if ev.other > NO_HANDLE { projection_any_hint(session, ev.other, mask, at, now); }
+        }
+        Event::SOLD | Event::SALE_REFUND | Event::PRODUCTION_CANCELLED => {
+            let mask = ProjDirty::IDENTITY.union(ProjDirty::PRODUCTION);
+            if ev.subject > NO_HANDLE { projection_own_hint(session, ev.subject, mask, at, now); }
+        }
+        Event::REPAIR_TOGGLED => {
+            let mask = ProjDirty::HEALTH.union(ProjDirty::PRODUCTION);
+            if ev.subject > NO_HANDLE { projection_own_hint(session, ev.subject, mask, at, now); }
+        }
+        Event::GRINDER_REFUND => {
+            let mask = ProjDirty::IDENTITY.union(ProjDirty::PRODUCTION);
+            if ev.subject > NO_HANDLE { projection_any_hint(session, ev.subject, mask, at, now); }
+        }
+        _ => {}
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeAction {
     None,
@@ -567,6 +757,10 @@ struct State {
     last_frame: Option<u64>,
     run: Option<host::Session>,
     probe: Option<Probe>,
+    /// Shared logical-intent queue for the active run (Opening/Economy/
+    /// Reinforce/Front). Created lazily by host::tick through
+    /// `run_intent_bridge`; cleared and barrier-invalidated on cancel/rewind.
+    run_intents: Option<IntentBridge>,
     suspended: BTreeMap<i64,host::SuspendedOrders>,
     protected:seat::ManualHolds,
     /// AUTH-01/04 exact-incarnation core holds (shared host book reads this).
@@ -589,6 +783,7 @@ impl Default for State {
             last_frame: None,
             run: None,
             probe: None,
+            run_intents: None,
             suspended:BTreeMap::new(),
             protected:Default::default(),
             holds:Default::default(),
@@ -617,6 +812,9 @@ impl State {
         if let Some(session) = self.run.take() {
             self.suspended.insert(session.viewer,session.suspend());
         }
+        if let Some(mut intents) = self.run_intents.take() {
+            let _ = intents.invalidate_all();
+        }
         // No Stop: cancelling never undoes an admitted native action and never
         // overrides player input. Unresolved ticketless attempts are archived
         // unknown by manual_move_cancel, not credited.
@@ -630,6 +828,48 @@ impl State {
         self.holds.clear_match();
         self.session = self.session.saturating_add(1);
     }
+}
+/// Shared bridge configuration for the run intent queue (bounded 100 orders /
+/// 100 unit entries per callback frame, matching the MoveProbe default).
+fn run_intent_config() -> BridgeConfig {
+    BridgeConfig {
+        max_orders_per_frame: 100,
+        max_unit_entries_per_frame: 100,
+        max_validations_per_frame: 100,
+        ..BridgeConfig::default()
+    }
+}
+fn run_intent_stamp(st: &State) -> QueueStamp {
+    // Copilot has no rules-digest transport; rule_digest stays 0 and a real
+    // session/epoch change invalidates the queue through observe_context.
+    QueueStamp {
+        session: st.session,
+        grant: st.epoch,
+        authority_epoch: st.epoch,
+        rule_digest: 0,
+    }
+}
+/// Shared logical-intent bridge for the active run. host::tick stages drained
+/// W15/runtime proposals here; a cancelled/rewound run drops its bridge, so
+/// this only ever creates one for the current session/epoch.
+fn run_intent_bridge(st: &mut State) -> &mut IntentBridge {
+    let stamp = run_intent_stamp(st);
+    let config = run_intent_config();
+    st.run_intents.get_or_insert_with(|| IntentBridge::new(stamp, config))
+}
+/// Apply the current session/grant/authority context to the run bridge.
+/// Returns whether the O(1) barrier changed and invalidated local intents.
+fn sync_run_intents(st: &mut State) -> bool {
+    let stamp = run_intent_stamp(st);
+    let Some(intents) = st.run_intents.as_mut() else { return false; };
+    intents.observe_context(stamp).changed
+}
+/// Cancel only local pending intents of this exact actor in the run bridge;
+/// no bridge yet means no queued logical intents to cancel.
+fn cancel_run_actor_intents(st: &mut State, actor: ActorId, now: u64,
+    reason: CancelReason) -> usize {
+    let Some(intents) = st.run_intents.as_mut() else { return 0; };
+    cancel_pending_for_actor(intents, actor, now, reason)
 }
 /// Legacy raw-handle holds are the Copilot boundary; exact-incarnation holds
 /// supplement them whenever the live identity ledger knows the actor. Both are
@@ -1072,17 +1312,43 @@ fn on_hotkey(e: &ClientEventRecord) {
                 announce("SkyLyn: select units to reserve or release");return;
             };
             let hand=skylyn::core::HandId(me.0);
+            let now=u64::try_from(client::frame()).unwrap_or(0);
             if held{
                 let exact:Vec<ActorId>=st.run.as_ref().filter(|s|s.viewer==me.0)
                     .map(|s|selected.iter().filter_map(|&raw|s.identities.own(raw).map(|i|i.id)).collect())
                     .unwrap_or_default();
                 for actor in exact{st.holds.reserve(hand,actor);}
+                // Actor-scoped hold: only the selected actors' local pending
+                // logical intents are cancelled and their projection rows
+                // marked ManualHold; the shared run, other actors' tasks and
+                // already-submitted ticketless attempts stay alive.
+                if st.run.as_ref().is_some_and(|s|s.viewer==me.0) {
+                    for &raw in &selected {
+                        let actor=st.run.as_ref().and_then(|s|s.identities.own(raw).map(|i|i.id));
+                        if let Some(actor)=actor {
+                            let _=cancel_run_actor_intents(&mut st,actor,now,CancelReason::ManualOverride);
+                        }
+                        if let Some(run)=st.run.as_mut() {
+                            if let Some(key)=run.projection.own_key_for_native(raw) {
+                                let push=run.projection.seed_manual_hold(key,now,now);
+                                note_projection_push(&mut run.projection,push,now,now);
+                            }
+                        }
+                    }
+                }
+                // A single-task probe on a held actor is cancelled; a probe
+                // on another actor is unrelated and stays armed.
+                if st.probe.as_ref().is_some_and(|p|p.viewer==me.0&&selected.contains(&p.raw)) {
+                    if let Some(mut probe)=st.probe.take() {
+                        probe.cancel_shared();
+                        st.suspended.insert(probe.viewer,probe.session.suspend());
+                    }
+                }
             }else{
                 for &raw in &selected{release_manual_hold(&mut st,me.0,raw);}
             }
-            // Cancel live grants without issuing Stop; already queued effects
-            // remain in same-house recovery. Holds persist through rearming.
-            st.cancel();
+            // Holds persist through rearming; never cancel the whole run for an
+            // actor-scoped hold (Ctrl+Alt+X remains the explicit full cancel).
             announce(if held{"SkyLyn: selected units reserved for player"}
                 else{"SkyLyn: selected holds released; rearm explicitly"});
             return;
@@ -1142,6 +1408,8 @@ fn on_hotkey(e: &ClientEventRecord) {
                         match_id: 0, session: st.session, seat: me.0,
                         authority_epoch: st.epoch, rule_digest: 0,
                     }),
+                large_roster: Default::default(),
+                pending_own_feed: Vec::new(),
             });
             let suspended = st.suspended.remove(&me.0);
             st.run.as_mut().unwrap().restore(suspended);
@@ -1241,6 +1509,8 @@ fn on_hotkey(e: &ClientEventRecord) {
                     match_id: 0, session: st.session, seat: me.0,
                     authority_epoch: st.epoch, rule_digest: 0,
                 }),
+            large_roster: Default::default(),
+            pending_own_feed: Vec::new(),
         };
         let suspended = st.suspended.remove(&me.0);
         session.restore(suspended);
@@ -1272,38 +1542,78 @@ fn on_hotkey(e: &ClientEventRecord) {
 }
 fn on_sim_event(e: &ClientEventRecord) {
     let Some(sim) = e.sim_event() else {
-        return;
-    };
-    STATE.with(|state| {
-        if let Some(session) = state.borrow_mut().run.as_mut() {
-            session.receipt(sim, CommandIssuer::ClientModule);
-        }
-    });
-    // Explicit player input yields at the host boundary, not inside policy.
-    // An event is a hint, never a correlated attempt receipt or effect.
-    if sim.kind == Event::COMMANDED && CommandIssuer::from_id(sim.id) == Some(CommandIssuer::Player)
-    {
+        // Malformed/truncated SimEvent payload: no house or actor can be
+        // attributed, so only the active run's projection continuity gap is
+        // recorded. No actor incarnation, hint or authority is fabricated.
         STATE.with(|s| {
             let mut st = s.borrow_mut();
-            if st.run.as_ref().is_some_and(|o| o.viewer == sim.house) {
-                // The native event is per actor when subject is nonzero.
-                // A house-wide order still yields the entire opening.
-                hold_player_actor(&mut st,sim.house,sim.subject);
-                st.cancel();
-                announce("SkyLyn: player control");
+            let now = u64::try_from(client::frame()).unwrap_or(0);
+            if let Some(run) = st.run.as_mut() {
+                let _ = run.projection.seed_continuity_gap(now, now);
+            }
+        });
+        return;
+    };
+    let ev = *sim;
+    let now = u64::try_from(client::frame()).unwrap_or(0);
+    STATE.with(|state| {
+        let mut st = state.borrow_mut();
+        // 1. Real client_on_events -> active run's per-session ProjectionSync
+        // inbox via seed_* (viewer-house legal events only, current-generation
+        // keys only, no fabricated incarnation/authority, overflow => gap).
+        if let Some(session) = st.run.as_mut() {
+            seed_projection_event(session, &ev, now);
+        }
+        // 2. Existing native command hint / refusal receipt observation.
+        if let Some(session) = st.run.as_mut() {
+            session.receipt(&ev, CommandIssuer::ClientModule);
+        }
+        // 3. A dead own actor ends its raw hold; exact holds are pruned by the
+        // next complete census so a replacement incarnation is never held.
+        if ev.kind == Event::KILLED && ev.subject > NO_HANDLE && ev.other == NO_HANDLE
+            && st.run.as_ref().is_some_and(|run| run.viewer == ev.house)
+        {
+            release_manual_hold(&mut st, ev.house, ev.subject);
+        }
+        // 4. Explicit player input yields at the host boundary, not inside
+        // policy. An event is a hint, never a correlated attempt receipt/effect.
+        if ev.kind == Event::COMMANDED
+            && CommandIssuer::from_id(ev.id) == Some(CommandIssuer::Player)
+        {
+            if st.run.as_ref().is_some_and(|o| o.viewer == ev.house) {
+                if ev.subject != 0 {
+                    // Single-actor player command: reserve that exact actor and
+                    // cancel only its local pending logical intents. The shared
+                    // run, unrelated actors/tasks and already-submitted ticketless
+                    // observation stay alive; Port final checks + authority holds
+                    // block any later submission for the held actor.
+                    hold_player_actor(&mut st, ev.house, ev.subject);
+                    let actor = st.run.as_ref()
+                        .and_then(|s| s.identities.own(ev.subject).map(|i| i.id));
+                    if let Some(actor) = actor {
+                        let _ = cancel_run_actor_intents(&mut st, actor, now,
+                            CancelReason::ManualOverride);
+                    }
+                    announce("SkyLyn: player control");
+                } else {
+                    // House-wide player order has no exact actor and yields the
+                    // entire shared run, as before.
+                    st.cancel();
+                    announce("SkyLyn: player control");
+                }
                 return;
             }
-            let matches = st.probe.as_ref().is_some_and(|p| p.viewer == sim.house
-                && (sim.subject == 0 || sim.subject == p.raw));
+            let matches = st.probe.as_ref().is_some_and(|p| p.viewer == ev.house
+                && (ev.subject == 0 || ev.subject == p.raw));
             if matches {
-                if sim.subject != 0 {
-                    hold_player_actor(&mut st, sim.house, sim.subject);
+                if ev.subject != 0 {
+                    hold_player_actor(&mut st, ev.house, ev.subject);
                 }
                 st.cancel();
                 announce("SkyLyn: player control");
             }
-        });
-    }
+        }
+    });
 }
 fn render(_dt: f32, _alpha: f32) {
     let Ok(now) = u64::try_from(client::frame()) else {
@@ -1319,7 +1629,21 @@ fn render(_dt: f32, _alpha: f32) {
             host::invalidate();
         }
         st.last_frame = Some(now);
+        // Client render may be invoked repeatedly for one simulation frame
+        // (redraw, overlay, pause/resume). Strategy, logical intents and native
+        // order submission are per sim frame: the shared FrameScheduler gate
+        // admits one Run per session+seat+sim_frame and returns Duplicate for
+        // repeats (it is reset by host::invalidate on rewind/start). Events and
+        // hotkeys remain immediate in their own callbacks.
+        if st.run.is_some() || st.probe.is_some() {
+            let seat = st.run.as_ref().map(|r| r.viewer)
+                .or_else(|| st.probe.as_ref().map(|p| p.viewer)).unwrap_or(0);
+            if matches!(host::render_admit(st.session, seat, now), host::RenderAdmit::Duplicate) {
+                return;
+            }
+        }
         if st.run.is_some() {
+            let _ = sync_run_intents(&mut st);
             host::tick(&mut st, now);
             return;
         }
@@ -1356,8 +1680,6 @@ mod adapter_facts_capability_tests {
         assert!(adapter_facts::repair_bay(u).is_err());
         assert!(adapter_facts::building_repairing(u).is_err());
         assert!(adapter_facts::invulnerability_left(u).is_err());
-        assert!(adapter_facts::occupied_reach(u).is_err());
-        assert!(adapter_facts::active_weapon(u).is_err());
         assert!(adapter_facts::controlled_by_own(u).is_err());
         assert!(adapter_facts::controller(u).is_err());
         assert!(adapter_facts::control_immune(u).is_err());
@@ -1369,8 +1691,6 @@ mod adapter_facts_capability_tests {
         assert!(adapter_facts::repair_toggled(&empty, vera20k_sdk::House(1)).is_err());
         assert!(adapter_facts::grinder_refund(u).is_err());
         assert!(adapter_facts::repair_quote_cost(u).is_err());
-        assert!(adapter_facts::own_selected(u).is_err());
-        assert!(adapter_facts::own_control_group(u).is_err());
         assert!(adapter_facts::team_script_member(u).is_err());
         assert!(adapter_facts::earned(vera20k_sdk::House(1)).is_err());
         assert!(adapter_facts::is_cell_in_playfield(vera20k_sdk::Cell(0)).is_err());
@@ -1386,6 +1706,117 @@ mod adapter_facts_capability_tests {
         assert!(adapter_facts::strike_at(vera20k_sdk::Cell(0)).is_err());
         assert!(adapter_facts::own_sellable(u).is_err());
         assert!(adapter_facts::observed_weapon_ranges(u).is_err());
+    }
+
+    /// Lawful client-namespace own-object facts are exposed without the
+    /// StandardPlayer feature: Host `client_reads` allows own-object
+    /// `all`/`own` properties, and these ids are answered by the simulation
+    /// Reader. Availability is pure; values are exercised by real-Host tests.
+    #[test]
+    fn copilot_legal_own_object_facts_are_available() {
+        // Host-target tests have no wasm imports; the real guest is wasm32.
+        let live = cfg!(target_arch = "wasm32");
+        assert_eq!(adapter_facts::mission_available(), live);
+        assert_eq!(adapter_facts::target_available(), live);
+        assert_eq!(adapter_facts::destination_available(), live);
+        assert_eq!(adapter_facts::target_in_range_available(), live);
+        assert_eq!(adapter_facts::can_fire_at_target_available(), live);
+        assert_eq!(adapter_facts::is_deployed_available(), live);
+        assert!(!adapter_facts::team_script_member_available());
+        assert!(adapter_facts::repair_bay_available(Techno(1)).is_err());
+        assert!(!adapter_facts::can_reach_by_available());
+    }
+}
+
+#[cfg(test)]
+mod shared_intent_cancel_tests {
+    use super::*;
+    use skylyn::core::intent_queue::{TargetRef, ValidationContext};
+    fn stamp() -> QueueStamp {
+        QueueStamp { session: 9, grant: 7, authority_epoch: 1, rule_digest: 0xabc }
+    }
+    fn actor(n: i64) -> ActorId {
+        ActorId { session: 9, native: n, incarnation: 1 }
+    }
+    fn all_live(_: ActorId) -> bool { true }
+    fn all_auth(_: ActorId, _: Domain) -> bool { true }
+    fn all_target(_: &TargetRef) -> bool { true }
+    fn ctx(now: u64) -> ValidationContext<'static> {
+        ValidationContext { now, actor_live: &all_live, actor_authorized: &all_auth,
+            target_valid: &all_target, quota_available: true }
+    }
+    fn move_stage(now: u64, n: i64, cell: i64) -> StageIntent {
+        StageIntent::new(actor(n), TaskId(n as u64), Domain::Forces,
+            RuntimeOrder::ManualMove { ty: 70, at: CellKey(n), cell: CellKey(cell) },
+            now, 10_000)
+    }
+    fn queued(outcome: StageOutcome) -> IntentId {
+        match outcome {
+            StageOutcome::Queued(id) => id,
+            StageOutcome::Replaced { intent_id, .. } => intent_id,
+            other => panic!("expected queued, got {other:?}"),
+        }
+    }
+    #[test]
+    fn cancel_pending_for_actor_is_scoped_and_keeps_native_submitted() {
+        let now = 10u64;
+        let mut b = IntentBridge::new(stamp(), run_intent_config());
+        let a = actor(1);
+        let a_sub = queued(b.stage_intent(move_stage(now, 1, 1000), now).unwrap());
+        let first = b.drain_batch(now, BridgeBudget::new(10, 10), &ctx(now));
+        assert_eq!(first.intents.len(), 1);
+        assert_eq!(first.intents[0].intent_id, a_sub);
+        b.record_native_submitted(a_sub,
+            NativeSubmissionWitness::from_gateway(77, now), now).unwrap();
+        assert_eq!(b.stage(a_sub), Some(IntentStage::NativeSubmitted));
+        // Pending local intent for the same exact actor on another scope/order.
+        let a_local = queued(b.stage_intent(StageIntent::new(a, TaskId(11), Domain::Forces,
+            RuntimeOrder::ManualMove { ty: 70, at: CellKey(1), cell: CellKey(1001) },
+            now, 10_000), now).unwrap());
+        let b_local = queued(b.stage_intent(move_stage(now, 2, 2000), now).unwrap());
+        assert_ne!(a_sub, a_local);
+        let cancelled = cancel_pending_for_actor(&mut b, a, now, CancelReason::ManualOverride);
+        assert_eq!(cancelled, 1);
+        assert_eq!(b.stage(a_local), Some(IntentStage::Cancelled));
+        assert_eq!(b.stage(b_local), Some(IntentStage::Queued));
+        assert_eq!(b.stage(a_sub), Some(IntentStage::NativeSubmitted));
+        assert_eq!(b.metrics().submitted, 1);
+        // Cancelling an actor with nothing local pending is a no-op.
+        assert_eq!(cancel_pending_for_actor(&mut b, a, now, CancelReason::ManualOverride), 0);
+        assert_eq!(b.stage(b_local), Some(IntentStage::Queued));
+    }
+    #[test]
+    fn run_intent_stamp_change_invalidates_local_intents_and_cancel_clears_bridge() {
+        let mut st = State { session: 9, epoch: 7, ..State::default() };
+        let now = 10u64;
+        let id = {
+            let bridge = run_intent_bridge(&mut st);
+            queued(bridge.stage_intent(move_stage(now, 3, 3000), now).unwrap())
+        };
+        assert_eq!(st.run_intents.as_ref().unwrap().stage(id), Some(IntentStage::Queued));
+        assert!(!sync_run_intents(&mut st));
+        st.epoch = st.epoch.saturating_add(1);
+        assert!(sync_run_intents(&mut st));
+        assert_eq!(st.run_intents.as_ref().unwrap().stage(id), Some(IntentStage::Invalidated));
+        st.cancel();
+        assert!(st.run_intents.is_none());
+    }
+    #[test]
+    fn projection_overflow_seeds_explicit_continuity_gap() {
+        use host::projection_sync::{ProjectionConfig, ProjectionContext, ProjectionSync};
+        let ctx = ProjectionContext { match_id: 1, session: 9, seat: 5,
+            authority_epoch: 7, rule_digest: 0 };
+        let mut sync = ProjectionSync::new(ctx,
+            ProjectionConfig { event_capacity: 1, ..ProjectionConfig::default() });
+        let first = sync.seed_continuity_gap(1, 1);
+        let second = sync.seed_continuity_gap(2, 2);
+        assert_eq!(first, InboxPush::Queued);
+        assert_eq!(second, InboxPush::OverflowGap);
+        // The shared overflow path marks the inbox gap; the Copilot helper also
+        // seeds an explicit continuity gap (never silently treating loss as OK).
+        note_projection_push(&mut sync, second, 2, 2);
+        assert!(sync.inbox_gap());
+        assert!(sync.coverage().inbox_gap);
     }
 }
 
@@ -1457,6 +1888,8 @@ mod manual_hold_boundary_tests {
                     match_id: 0, session: st_session, seat: viewer,
                     authority_epoch: epoch, rule_digest: 0,
                 }),
+            large_roster: Default::default(),
+            pending_own_feed: Vec::new(),
         };
         (session, actor)
     }

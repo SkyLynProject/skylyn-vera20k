@@ -445,6 +445,20 @@ impl LifecycleArchive {
     }
 }
 
+/// Read-only snapshot of the last Gateway attempt created for an actor.
+/// Adapters use it to bind an accepted staged intent to its real attempt id
+/// and native ticket; it never creates, retries or settles anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeAttemptToken {
+    pub attempt_id: u64,
+    pub tick: Tick,
+    pub ticket: Option<NativeTicket>,
+    pub submitted: bool,
+    pub task: TaskId,
+    pub revision: u64,
+    pub action: Order,
+}
+
 pub struct Runtime {
     strategy: super::l0::strategy_policy::Director,
     recovered: recovery::Ledger,
@@ -470,12 +484,21 @@ pub struct Runtime {
     l2: Coordinator<Order>,
     gateway: Gateway<Order>,
     manual_move: Option<ManualMoveState>,
+    /// Optional adapter-supplied W15 collect admission gate. Returning false
+    /// stages the proposal in the shared IntentBridge BEFORE any W15 ask, L2
+    /// reservation/task, Gateway attempt or Host sink call; the owner intent
+    /// receives Deferred and may retry next frame.
+    admission_gate: Option<Box<dyn FnMut(&Proposal<Order>) -> bool>>,
     /// Optional adapter-supplied fuel probe (host budget_left). Core remains
     /// SDK-free; host code installs a closure that reports remaining callback
     /// operations so advance can stage/skip non-essential work conservatively.
     /// Interior mutability lets immutable analysis paths (review snapshot)
     /// report their own phase costs without borrowing Runtime mutably.
     fuel_probe: std::cell::RefCell<Option<Box<dyn FnMut(&'static str) -> i64>>>,
+    /// Bounded stage/fuel trace recorded only while a fuel probe is installed.
+    /// The adapter drains/formats it after advance; core does no formatting.
+    #[cfg(feature = "migration-trace")]
+    fuel_trace: std::cell::RefCell<Vec<(&'static str, i64)>>,
     job: Option<Job>,
     defense_job: Option<Job>,
     /// W15 collect-then-resolve engines: one main frame batch for
@@ -504,6 +527,10 @@ pub struct Runtime {
     /// Last automatic/explicit-recorded rule recheck report (both cancelled
     /// uncommitted and retained submitted stale task ids plus state/version).
     last_rule_recheck: Option<RuleRecheckReport>,
+    /// Last tick at which the automatic rule recheck ran. Stable rules need no
+    /// full task scan every frame; version/status changes and a periodic bound
+    /// still force a fresh recheck.
+    last_rule_recheck_at: Tick,
     /// Bounded owner-queryable records for submitted/pending stale tasks that
     /// were retained for exact settlement; cleared explicitly or evicted oldest.
     stale_rule_results: std::collections::BTreeMap<TaskId, StaleRuleResult>,
@@ -1039,6 +1066,25 @@ impl Runtime {
     pub fn active_pending(&self, scope: CommandScope) -> bool {
         self.gateway.pending(scope)
     }
+    /// Install/clear the temporary W15 collect admission gate. The gate sees
+    /// each non-safety collected proposal before W15 collect/resolve: false
+    /// stages it outside W15 (no ask, no L2 reservation/task, no Gateway
+    /// attempt, no Host sink call) and reports Deferred to its owner intent.
+    pub fn set_admission_gate(&mut self, gate: Option<Box<dyn FnMut(&Proposal<Order>) -> bool>>) {
+        self.admission_gate = gate;
+    }
+    /// Read-only snapshot of the last Gateway attempt for an actor.
+    pub fn last_native_attempt(&self, actor: ActorId) -> Option<NativeAttemptToken> {
+        self.gateway.last(actor).map(|attempt| NativeAttemptToken {
+            attempt_id: attempt.id,
+            tick: attempt.tick,
+            ticket: attempt.native_ticket,
+            submitted: attempt.submitted,
+            task: attempt.task,
+            revision: attempt.revision,
+            action: attempt.action,
+        })
+    }
     pub fn detached_len(&self) -> usize { self.detached.len() }
     pub fn detached_pending(&self, scope: CommandScope) -> bool {
         self.detached.iter().any(|s| s.pending(scope))
@@ -1153,7 +1199,10 @@ impl Runtime {
             l2: Coordinator::with_namespace(task_namespace(session, grant, now)),
             gateway: Gateway::new(1),
             manual_move: None,
+            admission_gate: None,
             fuel_probe: std::cell::RefCell::new(None),
+            #[cfg(feature = "migration-trace")]
+            fuel_trace: std::cell::RefCell::new(Vec::new()),
             job: None,
             defense_job: None,
             w15: w15::W15Engine::new(now),
@@ -1165,6 +1214,7 @@ impl Runtime {
             rule_version_seen: false,
             rule_cache_generation: 0,
             last_rule_recheck: None,
+            last_rule_recheck_at: 0,
             stale_rule_results: Default::default(),
             recovered_claims: Default::default(),
             diagnostics: crate::core::FatalDiagnostics::new(),
@@ -1305,6 +1355,11 @@ impl Runtime {
     /// resolving/reconciling the diagnostic releases its fingerprint.
     pub fn auto_fatal_inconsistencies(&mut self, at: Tick) -> Vec<crate::core::DiagnosticId> {
         let mut produced = Vec::new();
+        // No leaked task and no held lease => no claim can be held by another
+        // task. Skip the full task scan on ordinary planning frames.
+        if self.w15_leaked_tasks.is_empty() && self.l2.lease_count() == 0 {
+            return produced;
+        }
         let rule = self.rule_gate.current();
         let recipients = [
             crate::core::DiagnosticRecipient::L1,
@@ -1341,11 +1396,12 @@ impl Runtime {
             }
         }
         for id in self.l2.task_ids() {
-            let (active, actor, claims) = match self.l2.task(id) {
-                Some(t) => (t.state.active(), t.spec.actor, t.spec.claims.clone()),
-                None => continue,
-            };
-            if !active { continue; }
+            let Some(t) = self.l2.task(id) else { continue; };
+            // Terminal task stubs remain for inspection but cannot hold or
+            // declare active claims; avoid cloning their specs.
+            if !t.state.active() || t.spec.claims.is_empty() { continue; }
+            let actor = t.spec.actor;
+            let claims = t.spec.claims.clone();
             for resource in claims {
                 let Some(holder) = self.l2.holder(&resource) else { continue; };
                 if holder == id { continue; }
@@ -1919,41 +1975,73 @@ impl Runtime {
         }
         let _ = self.fuel("after_w15_begin");
         let _ = self.auto_fatal_inconsistencies(f.now);
+        self.diag_fuel("after_auto_fatal");
         if self.rule_version_seen {
             // Consume retired rule versions at the runtime frame boundary:
             // uncommitted stale plans are cancelled and submitted/pending ones
             // remain settlement-only; report is persisted/queryable rather
             // than discarded (idempotent per frame).
-            self.auto_recheck_rule_results(f.now);
+            let current = self.rule_gate.current();
+            let blocked = !self.rule_gate.publish_allowed();
+            let changed = self.last_rule_recheck.as_ref().is_none_or(|r|
+                r.version != current || r.blocked != blocked);
+            let due = changed || !self.stale_rule_results.is_empty()
+                || f.now.saturating_sub(self.last_rule_recheck_at) >= 300;
+            if due {
+                self.auto_recheck_rule_results(f.now);
+                self.last_rule_recheck_at = f.now;
+            }
         }
+        self.diag_fuel("after_rule_recheck");
+        self.diag_fuel("life_start");
+        // Cheap fail-closed snapshot integrity guard. The previous BTreeSet +
+        // BTreeMap construction cost ~21k guest ops on every heavy frame; the
+        // native->ActorId map is now built only when an open L2 task actually
+        // needs lifetime reconciliation.
         let lifecycle_own=if f.autonomous && f.native_production.is_some() {
-            let mut rows=std::collections::BTreeMap::new();
-            let handles=f.own_handles.iter().copied().collect::<std::collections::BTreeSet<_>>();
-            if handles.len()!=f.own_handles.len() || f.own_types.iter().any(|(id,ty)|
+            let n=f.own_handles.len();
+            let mut stack=[0i64;128];
+            let mut heap=Vec::new();
+            let sorted:&mut [i64]=if n<=stack.len(){
+                stack[..n].copy_from_slice(&f.own_handles); &mut stack[..n]
+            }else{
+                heap.extend_from_slice(&f.own_handles); &mut heap[..]
+            };
+            sorted.sort_unstable();
+            let duplicate_handles=sorted.windows(2).any(|w|w[0]==w[1]);
+            let duplicate_types=f.own_types.iter().enumerate().any(|(i,(id,_))|
+                f.own_types[..i].iter().any(|(other,_)| other.native==id.native));
+            if duplicate_handles || duplicate_types || f.own_types.iter().any(|(id,ty)|
                 id.session!=self.session || id.native==0 || *ty==0
-                || !handles.contains(&id.native) || rows.insert(id.native,*id).is_some()) {
+                || sorted.binary_search(&id.native).is_err()) {
                 self.strategy.interrupt_economy_evidence();
                 return Report::Waiting;
             }
             self.gateway.begin_frame(f.now);
-            Some(rows)
+            Some(())
         }else{None};
+        self.diag_fuel("life_validated");
+        self.diag_fuel("after_lifecycle");
         // Advance the Gateway frame watermark for every validated snapshot,
         // including frames without new orders, so a delayed proposal from an
         // earlier tick cannot pass merely because no attempt existed yet.
         self.gateway.begin_frame(f.now);
+        self.diag_fuel("after_gateway_begin");
         if self.last.is_none_or(|at| at / 300 != f.now / 300) {
             // Terminal task stubs are retained until explicit L1/player removal.
+            self.diag_fuel("before_gateway_prune");
             self.gateway.prune(f.now);
+            self.diag_fuel("after_gateway_prune");
         }
         // Explicit manual move (ClientCopilot probe): observe exact current
         // own-unit evidence / retry a refused sink through the same W15+
         // Gateway path. Never credits a ticket or a pre-submit event.
         let manual_report = self.manual_move_observe(f, sink);
+        self.diag_fuel("after_manual_move");
         if f.autonomous&&f.auth.epoch==self.grant&&f.now>=self.started
             &&self.last.is_none_or(|at|f.now>=at)&&f.stamp.tick==f.now&&f.own_pages>0
             &&f.assets.iter().all(|a|a.id.session==self.session)
-            &&self.fuel_at_least("obs_economy", 215_000){
+            &&self.fuel_at_least("obs_economy", self.observation_reserve(f)){
             self.economy_ops.wallet.sample(f.now,f.cash);
             self.economy_ops.observe_miners(f);
             if let Some(region)=f.aux_production.economy.as_ref()
@@ -1968,6 +2056,7 @@ impl Runtime {
                 self.capacity=Default::default();
             }
         }
+        self.diag_fuel("after_obs_economy");
         let reliable_ore_assets=self.assets_match_for_ore(f);
         if let Some(s) = f.district.as_ref().and_then(|d| d.ore.as_ref()) {
             if reliable_ore_assets && f.stamp.tick == f.now && s.at == f.now && s.bays == service::bay_ids(&f.assets)
@@ -2004,7 +2093,7 @@ impl Runtime {
             .unwrap_or_default();
         if f.autonomous&&f.auth.epoch==self.grant&&f.now>=self.started
             &&self.last.is_none_or(|t|f.now>=t)&&f.assets.iter().all(|a|a.id.session==self.session)
-            &&self.fuel_at_least("obs_theater", 215_000){
+            &&self.fuel_at_least("obs_theater", self.observation_reserve(f)){
             let intel_view = self.intel.board_view();
             self.theater.observe_with_intel(f, intel_view.as_ref());
         }
@@ -2049,7 +2138,7 @@ impl Runtime {
         if f.autonomous && f.auth.epoch == self.grant && f.now >= self.started
             && self.last.is_none_or(|last| f.now >= last)
             && f.assets.iter().all(|a| a.id.session == self.session)
-            && self.fuel_at_least("obs_autonomous", 215_000)
+            && self.fuel_at_least("obs_autonomous", self.observation_reserve(f))
         {
             self.campaign.observe(f,self.strategy.protecting_base()||alarm,self.strategy.rebuilding_force());
             self.observe_long_game(f);
@@ -2158,7 +2247,12 @@ impl Runtime {
         // trivial_fast commit (prework~35k + Port floor90k) once service
         // collects, while the 205k optional gate would starve Harvest forever.
         let service_ok = self.fuel_at_least("service_pass",
-            if f.autonomous { 145_000 } else { 190_000 });
+            if f.autonomous {
+                // On a frame whose main W15 batch already holds a production
+                // ask, lease the remaining budget to W15 review/commit + Port
+                // floor; service/harvest runs on non-pending frames.
+                if self.w15_main.has_pending() { 195_000 } else { 145_000 }
+            } else { 190_000 });
         let result = if service_ok { match (&f.district, result) {
             (Some(d), prior) if f.autonomous && !matches!(prior, Report::Stopped(_)) => {
                 let mobile = self.service(f, d, sink);
@@ -2281,7 +2375,15 @@ impl Runtime {
         };
         let result = if let Some(front) = &f.front
             && !matches!(result, Report::Stopped(_) | Report::Complete)
-            && self.optional_fuel_ok(f)
+            && (self.optional_fuel_ok(f)
+                // Combat/front orders are not optional window-dressing: when a
+                // legal front with own forces and contacts/recon points exists,
+                // allow the bounded FRONT_RESPOND collect at a lower gate while
+                // still preserving the W15 commit + Port floor envelope.
+                || (f.autonomous && self.fuel_at_least("front_pass", 170_000)
+                    && front.units.iter().any(|u| u.id.session == self.session
+                        && f.auth.permits(u.id, Domain::Forces))
+                    && (!front.contacts.is_empty() || !front.points.is_empty())))
         {
             let pose=if f.autonomous&&ground_available&&!mobility_attempted{
                 self.start_pose(f,sink)
@@ -2317,14 +2419,17 @@ impl Runtime {
             if f.autonomous { 100_000 } else { 120_000 });
         let main_report = if !self.w15_main.is_empty() {
             if matches!(result, Report::Stopped(_) | Report::Complete) || !main_fuel_ok {
+                self.diag_fuel(if !main_fuel_ok { "main_gate_low_fuel" } else { "main_gate_stopped" });
                 self.w15_abort_pending(f);
                 Report::Waiting
             } else {
+                self.diag_fuel("main_commit_call");
                 let r = self.w15_commit_main(f, sink);
                 let _ = self.fuel("after_main_commit");
                 r
             }
         } else {
+            self.diag_fuel("main_batch_empty");
             Report::Waiting
         };
         // F16-SCREEN releases are applied only after the unified W15
@@ -2348,8 +2453,15 @@ impl Runtime {
         // Deadline release is independent of the optional tactical projection;
         // a bounded/omitted domain scan must not leave an expired lease active.
         self.l2.reconcile_deadlines(f.now);
-        if let Some(own)=lifecycle_own.as_ref() {
-            self.l2.reconcile_lifetimes(own,f.auth.epoch,f.now);
+        if lifecycle_own.is_some() {
+            // Build the exact native->ActorId view only when open L2 tasks need
+            // it; terminal stubs and idle planning frames skip the allocation.
+            let open=self.l2.open_ids();
+            if !open.is_empty() {
+                let mut own=std::collections::BTreeMap::new();
+                for (id,_) in &f.own_types { own.insert(id.native,*id); }
+                self.l2.reconcile_lifetimes(&own,f.auth.epoch,f.now);
+            }
         }
         if matches!(result, Report::Stopped(_) | Report::Complete) {
             self.capture_unpaid();
@@ -2383,12 +2495,17 @@ impl Runtime {
             return Report::Waiting;
         }
         self.last = Some(f.now);
+        self.diag_fuel(if self.job.is_some() { "step_has_job" }
+            else if f.line != Line::Empty { "step_line_nonempty" }
+            else if f.assets.iter().any(|a| a.role == Role::Yard && a.ready) { "step_yard_ready" }
+            else { "step_no_ready_yard" });
         if f.now == u64::MAX {
             return Report::Stopped("opening deadline");
         }
         if self.observe_initial_deployment(f){return Report::Observed;}
         if self.settle_placement(CommandScope::Building,f){return Report::Observed;}
         if let Some(mut j) = self.job {
+            self.diag_fuel("step_job_path");
             // Native Busy of the exact queued type proves the request reached
             // the strip, not that it is paid. In the exclusive Bot seat only,
             // keep the debt/job but release the now idle actor lease. Both
@@ -2636,12 +2753,14 @@ impl Runtime {
                 return Report::Stopped("multiple yards require explicit assignment");
             }
             if !yard.ready || self.spending_quarantined(f) {
+                self.diag_fuel(if !yard.ready { "step_yard_not_ready" } else { "step_quarantined" });
                 #[cfg(test)]
                 if self.grant==11 && f.now==30 {eprintln!("yard precheck: {:?} {:?} {}",f.production_lines(),self.recovered.quarantines(f),yard.ready);}
                 return Report::Waiting;
             }
             let offer = if f.autonomous {
-                let Some(offer) = self.plan_offer(f) else { return Report::Waiting; };
+                let Some(offer) = self.plan_offer(f) else { self.diag_fuel("step_plan_none"); return Report::Waiting; };
+                self.diag_fuel(match offer.item { Item::Power=>"step_plan_power", Item::Barracks=>"step_plan_barracks", Item::Refinery=>"step_plan_refinery", Item::Weapons=>"step_plan_weapons", _=>"step_plan_other" });
                 offer
             } else {
             // L1 uses the original first four unconditional opening steps.
@@ -2678,7 +2797,9 @@ impl Runtime {
             }else{yard};
             (*yard, Domain::Production, Order::Queue(offer.product), offer.cost)
         } else {
+            self.diag_fuel("step_no_yard_branch");
             if f.autonomous && f.assets.iter().any(|a| a.role == Role::Yard && a.ready) {
+                self.diag_fuel("step_yard_held");
                 return Report::Waiting;
             }
             if self.recovered.initial_pending(){return Report::Waiting;}
@@ -2733,7 +2854,8 @@ impl Runtime {
         if f.autonomous && matches!(command, Order::Queue(_) | Order::Deploy { .. }) {
             // Collect-only production Queue/Deploy in the Runtime W15 main
             // frame; L2 reserve/assign happens only at commit for winners.
-            let _ = self.w15_collect_new_job(f, spec, cost, prior, source, command);
+            let collected = self.w15_collect_new_job(f, spec, cost, prior, source, command);
+            self.diag_fuel(if collected { "step_collected" } else { "step_collect_rejected" });
             return Report::Waiting;
         }
         if !f.autonomous {
@@ -2782,9 +2904,10 @@ impl Runtime {
         let trucks = f.assets.iter().filter(|a| a.role == Role::Truck).count();
         let blackout=Self::power_blackout(f);
         let first_core=self.missing_core(f);
+        self.diag_fuel("plan_enter");
         // Do not spend on optional infrastructure during a timed outage.
         // Missing first-core structures remain a separate recovery question.
-        if blackout==Some(true) && first_core.is_none(){self.clear_saving();return None;}
+        if blackout==Some(true) && first_core.is_none(){self.diag_fuel("plan_blackout");self.clear_saving();return None;}
         let free = f.cash.saturating_sub(self.spending_commitment(f)).clamp(0, i32::MAX as i64) as i32;
         let income = None; // Native spend is known; gross earned income is not.
         let fighters = f.district.as_ref().and_then(|d| d.roster.as_ref()).map_or(0, |r| r.mobile.len());
@@ -2892,7 +3015,7 @@ impl Runtime {
         let candidates:Vec<_> = offers.iter().map(|o| ResolvedPlanCandidate {item:o.item,type_id:o.product}).collect();
         // An empty bounded survey is not proof of no buildability. Preserve
         // a still-fresh essential appointment but never create one here.
-        if offers.is_empty() { return None; }
+        if offers.is_empty() { self.diag_fuel("plan_offers_empty"); return None; }
         let needs_reserve=blackout!=Some(true) && bays>0 && trucks>=2 && free>=2500
             && first_core.is_none()
             && f.defense.grid.is_some_and(|g|g.live_drain>0
@@ -2904,29 +3027,32 @@ impl Runtime {
         let power = if brownout || needs_reserve {
             offers.iter().find(|o| o.item==Item::Power).copied()
         } else { None };
-        if brownout && power.is_none(){return None;}
+        if brownout && power.is_none(){self.diag_fuel("plan_brownout_no_power");return None;}
         if let Some(item)=first_core {
-            if !candidates.iter().any(|c|c.item==item) && power.is_none() {return None;}
+            if !candidates.iter().any(|c|c.item==item) && power.is_none() {self.diag_fuel("plan_core_missing_offer");return None;}
         }
         // Optional gates are evaluated anew; no forecast-based bypass.
         let choice = choose_build_plan_step(context,&candidates,None);
         let selected = power.or_else(|| first_core.and_then(|item|
             offers.iter().find(|o|o.item==item).copied()))
             .or_else(|| choice.and_then(|c| offers.iter().find(|o| o.product==c.type_id).copied()));
-        let Some(mut offer) = selected else {self.clear_saving();return None;};
+        let Some(mut offer) = selected else {self.diag_fuel("plan_no_selection");self.clear_saving();return None;};
         // AP022 research generator splice: an optional powered consumer
         // needs one legal generator that covers its projected deficit.
         // Keep basic recovery distinct: only the actual missing core may
         // run without the discretionary power margin.
         if offer.power<0 {
-            if blackout==Some(true){return None;}
+            if blackout==Some(true){self.diag_fuel("plan_power_blackout");return None;}
             if let Some(g)=f.defense.grid {
                 let drain=i64::from(g.drain).saturating_add(offer.power.saturating_neg());
                 let deficit=drain.saturating_sub(i64::from(g.output));
                 if deficit>0 {
                     let essential=self.essential_offer(f,offer.item);
-                    let provider=offers.iter().find(|o|o.item==Item::Power&&
-                        if essential {o.power>0} else {o.power>=deficit}).copied()?;
+                    let Some(provider)=offers.iter().find(|o|o.item==Item::Power&&
+                        if essential {o.power>0} else {o.power>=deficit}).copied() else {
+                        self.diag_fuel("plan_no_power_provider");
+                        return None;
+                    };
                     if !essential && i64::from(free).saturating_sub(self.cash_cushion(f))
                         <provider.cost.saturating_add(offer.cost){return None;}
                     offer=provider;
@@ -2934,6 +3060,7 @@ impl Runtime {
             } else if f.aux_production.investment.is_some() && first_core.is_none() {
                 // No current projected grid on the native path: no optional
                 // consumer investment justified by missing observations.
+                self.diag_fuel("plan_no_grid");
                 return None;
             }
         }
@@ -2943,7 +3070,8 @@ impl Runtime {
         if offer.cost > available {
             // Protect the first buildable opening dependency or an actual
             // power deficit without pretending we have measured cash flow.
-            if self.essential_offer(f, offer.item) {
+            let essential = self.essential_offer(f, offer.item);
+            if essential {
                 self.saving = Some(SavingAppointment {
                     item: offer.item, product: offer.product, cost: offer.cost, verified: f.now,
                 });
@@ -2951,13 +3079,16 @@ impl Runtime {
             } else {
                 self.clear_saving();
             }
+            self.diag_fuel(if essential {"plan_wait_saving"} else {"plan_unaffordable"});
             return None;
         }
         self.clear_saving();
         // Last-miner recovery takes precedence if both purchases cannot fit.
         if miner > 0 && available < offer.cost.saturating_add(miner) {
+            self.diag_fuel("plan_miner_reserve");
             return None;
         }
+        self.diag_fuel(match offer.item { Item::Power=>"plan_pick_power", Item::Barracks=>"plan_pick_barracks", Item::Refinery=>"plan_pick_refinery", Item::Weapons=>"plan_pick_weapons", _=>"plan_pick_other" });
         Some(offer)
     }
 }
@@ -2984,7 +3115,64 @@ impl Runtime {
     }
     pub(super) fn fuel(&self, stage: &'static str) -> Option<i64> {
         let mut probe = self.fuel_probe.borrow_mut();
-        probe.as_mut().map(|p| p(stage))
+        let left = probe.as_mut().map(|p| p(stage));
+        #[cfg(feature = "migration-trace")]
+        if let Some(left) = left {
+            let mut trace = self.fuel_trace.borrow_mut();
+            if trace.len() < 96 { trace.push((stage, left)); }
+        }
+        left
+    }
+    /// Diagnostic-only stage probe. Compiled to an empty inline function unless
+    /// the migration-trace feature is enabled for a diagnostic build; the
+    /// production path pays no extra budget_left imports or trace bookkeeping.
+    #[inline(always)]
+    pub(super) fn diag_fuel(&self, stage: &'static str) {
+        #[cfg(feature = "migration-trace")]
+        { let _ = self.fuel(stage); }
+        #[cfg(not(feature = "migration-trace"))]
+        { let _ = stage; }
+    }
+    /// Drain the bounded stage/fuel trace recorded while the adapter fuel
+    /// probe was installed during the last advance. Empty without a probe.
+    pub fn take_fuel_trace(&self) -> String {
+        #[cfg(not(feature = "migration-trace"))]
+        { return String::new(); }
+        #[cfg(feature = "migration-trace")]
+        {
+        let mut trace = self.fuel_trace.borrow_mut();
+        if trace.is_empty() { return String::new(); }
+        let mut out = String::new();
+        for (stage, left) in trace.drain(..) {
+            // Compact diagnostic whitelist: full stage list overflows the
+            // host log ring and hides later bridge/finalize evidence.
+            if !matches!(stage,
+                "advance_start" | "after_w15_begin" | "after_auto_fatal"
+                | "after_rule_recheck" | "life_start" | "life_validated"
+                | "after_lifecycle" | "before_step" | "after_step" | "after_service" | "before_main_commit"
+                | "plan_enter" | "plan_pick_power" | "plan_pick_barracks"
+                | "plan_pick_refinery" | "plan_pick_weapons" | "plan_pick_other"
+                | "step_has_job" | "step_no_ready_yard" | "step_no_yard_branch"
+                | "step_collected" | "step_collect_rejected" | "service_pass"
+                | "front_pass" | "main_commit" | "w15_main_commit_early"
+                | "w15_resolved" | "w15_finalized" | "w15_main_commit"
+                | "w15_commit_pass" | "pre_building_free" | "pre_building_pending"
+                | "w15_committed" | "raw_submitted" | "raw_rejected"
+                | "raw_deferred" | "raw_denied" | "out_submitted" | "out_deferred"
+                | "out_denied" | "out_failed")
+            { continue; }
+            if !out.is_empty() { out.push(','); }
+            out.push_str(stage);
+            out.push('=');
+            out.push_str(&left.to_string());
+        }
+        out.push_str("|tasks=");
+        out.push_str(&self.l2.task_ids().len().to_string());
+        out.push_str(",open=");
+        out.push_str(&self.l2.open_ids().len().to_string());
+        out.push_str(&format!(",leases={}", self.l2.lease_count()));
+        out
+        }
     }
     pub(super) fn fuel_at_least(&self, stage: &'static str, reserve: i64) -> bool {
         self.fuel(stage).map_or(true, |left| left >= reserve)
@@ -2992,8 +3180,25 @@ impl Runtime {
     /// Reserve for starting one optional pass/collect while keeping enough
     /// room for the same-frame commit and adapter submission floor.
     pub(super) fn optional_fuel_ok(&self, f: &HostSnapshot) -> bool {
-        let reserve = if f.autonomous { 205_000 } else { 190_000 };
+        // Optional passes run after step() collected this frame's main batch.
+        // When a production Queue/Place/Deploy ask is pending for the unified
+        // commit, keep its W15 review+commit+Port-floor envelope untouched.
+        let reserve = if f.autonomous {
+            if self.w15_main.has_pending() { 250_000 } else { 205_000 }
+        } else { 190_000 };
         self.fuel_at_least("optional_pass", reserve)
+    }
+    /// Reserve for optional observation passes. On an idle-yard planning frame
+    /// with live build offers, the production ask needs the remaining budget
+    /// for W15 review/commit and the Host Port MIN_BUDGET floor; defer heavy
+    /// observations (they run on construction/harvest frames or when fuel is
+    /// ample) instead of spending the commit envelope.
+    fn observation_reserve(&self, f: &HostSnapshot) -> i64 {
+        let planning = f.autonomous && self.job.is_none() && f.line == Line::Empty
+            && !f.offers.is_empty()
+            && f.assets.iter().any(|a| a.ready && a.role == Role::Yard
+                && f.auth.permits(a.id, Domain::Production));
+        if planning { 280_000 } else { 215_000 }
     }
 
     /// Arm and submit one explicit single-actor native move through the shared
