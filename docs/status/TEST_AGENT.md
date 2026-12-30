@@ -13,7 +13,6 @@ rustup target add wasm32-unknown-unknown
 cargo fmt --all -- --check
 cargo check --locked --tests
 cargo test --locked --no-fail-fast
-python -B tools/verify_extraction.py
 python -B -m unittest discover -s tools -p test_native_smoke.py
 foreach ($adapter in 'bot','copilot') {
     Push-Location "adapters/vera20k-$adapter"
@@ -57,4 +56,4 @@ Bot 席位和 v4 本地玩家席位启动机制存在差异。以上命令产出
 ffprobe -v error -show_entries format=duration,size -of json "$RunDir/bot.mp4"
 ```
 
-核对渲染日志里的最终回放验证、视频可读性和时长。录制与渲染参数以该引擎版本为准。缺少素材、兼容引擎、GPU 或 ffmpeg 时，将受影响步骤标为 Not Run，附错误和剩余验证。对外提交只保留获准公开的结果和产物。上游回放文档见 [legacy/vera20k/docs/en/replay-video.md](legacy/vera20k/docs/en/replay-video.md)。
+核对渲染日志里的最终回放验证、视频可读性和时长。录制与渲染参数以该引擎版本为准。缺少素材、兼容引擎、GPU 或 ffmpeg 时，将受影响步骤标为 Not Run，附错误和剩余验证。对外提交只保留获准公开的结果和产物。上游回放文档原在 `legacy/vera20k/docs/en/replay-video.md`，该快照已于 2026-12-26 移除；需要时从固定提交 `cd3087b954f2bd07f415af6eff7e91a181e0ca73` 的独立 checkout 查阅。

@@ -43,7 +43,7 @@ L3 应能够自主使用这些知识选择局部行动，包括保持现状、�
 - `src/core/gateway.rs` 的 `CommandSink::submit` 返回 bool，只代表即时尝试。当前同任务同动作去重也会覆盖拒绝的尝试，需要在扩展行动时修正。
 - `src/core/coordination.rs` 当前主要是排他资源、单 Actor Task、总期限和无进展期限；容量资源、跨阶段保护和持续条件尚待扩展。
 - `adapters/vera20k-copilot/src/lib.rs` 仅实现显式委托的 Native Move，重新检查 `AutomationAllowed`、归属、session、预算等。
-- `legacy/` 是迁移语料，不参与 active Cargo 构建；旧能力或旧测试存在不代表新项目已实现或通过。
+- `legacy/` 曾是迁移语料，已于 2026-12-26 从工作树移除；旧能力或旧测试存在不代表新项目已实现或通过。来源清单保留在 `docs/evidence/legacy-source-manifest.json`。
 
 ## 2. 证据与有效规则体系
 
@@ -533,7 +533,7 @@ pub struct HostCapability {
 
 路径相对于 `skylyn/projects/skylyn-vera20k/`。迁移知识和算法，不迁移旧混合权责；旧实现与测试需在新架构重新验收。
 
-| 路径（legacy/vera20k/src/ 下）                                                                              | 提取重点                                                | 注意                                 |
+| 历史路径（原 legacy/vera20k/src/ 下，2026-12-26 已移除）                                                      | 提取重点                                                | 注意                                 |
 |-------------------------------------------------------------------------------------------------------------|---------------------------------------------------------|--------------------------------------|
 | rules/combat_capability.rs                                                                                  | UnitProfile、SeatUse、gunner_weapon、武器适配、海军武器 | 互斥效果和子单位固定折减不是最终模型 |
 | rules/capabilities.rs、rules/unit_role.rs、rules/gunner_turrets.rs                                          | 能力发现、替代武器、原版 IFV 映射                       | 移除固定槽扫描；区分原版与 MOD       |

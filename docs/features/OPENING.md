@@ -1,6 +1,6 @@
 # SkyLyn VERA20K · C88 开局托管
 
-本轮从 Continuation 87 接入项目，沿用 v4 的开局建造顺序。原始参考见 legacy/vera20k/src/sim/strategy/assist 的 expand.rs、plan.rs 和 build.rs。架构依据为 SkyLyn v1.0 的 AUTH、TASK、ACTOR、EXEC 和 EFFECT 不变量，以及 L0/L3/L4 开发规范的规则事实、经济生产与原生行动契约。
+本轮从 Continuation 87 接入项目，沿用 v4 的开局建造顺序。原始参考原在 `legacy/vera20k/src/sim/strategy/assist` 的 expand.rs、plan.rs 和 build.rs（历史快照已于 2026-12-26 移除）。架构依据为 SkyLyn v1.0 的 AUTH、TASK、ACTOR、EXEC 和 EFFECT 不变量，以及 L0/L3/L4 开发规范的规则事实、经济生产与原生行动契约。
 
 ## 使用
 
@@ -30,7 +30,6 @@ B 同时授予当前范围内的基地车部署和建筑队列使用权。新建
 
 ```powershell
 cargo check --locked --tests
-python -B tools/verify_extraction.py
 Set-Location adapters/vera20k-copilot
 cargo build --locked --release
 node ../../tools/opening_smoke.cjs target/wasm32-unknown-unknown/release/skylyn_ra2_copilot.wasm

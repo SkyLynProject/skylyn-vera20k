@@ -105,7 +105,7 @@ C92 的主要模块决策如下。
 | `world.rs::LocalGraph` | 规范及源码均表明主要是夹具/非 adapter 实际数据 | **替换** | 以 HostSnapshot + native/path cache 为主 |
 | Copilot `opening.rs` | 自己 Survey、自有策略、自有 Writer，直接 native order | **删除为独立策略链** | Opening 只变成 L1 初始 Intent/BuildPolicy 参数 |
 | Copilot `lib.rs::Controller` probe snapshot | 当前只给显式 armed 单实体，不是完整 house frame | **重写 adapter** | Bot adapter 构建 house-wide 合法 Snapshot；Copilot 用同一 runtime 加授权过滤 |
-| `legacy/` | 迁移语料，不在 active build | **归档只读** | 每项吸收完成后建立 provenance，不从运行时引用 |
+| `legacy/` | 历史迁移语料（2026-12-26 已从工作树移除） | **只留 provenance** | 原始来源清单在 `docs/evidence/legacy-source-manifest.json`，不再参与构建 |
 | 各类测试 fixture | 大量算法可测试，但不证明宿主接线 | **保留** | 与 Native contract tests 分离 |
 
 最严重的当前运行链问题在 `adapters/vera20k-copilot/src/lib.rs`：opening 存在时 `opening::tick` 后直接 return；`opening.rs` 自己从 SDK `find/read` 构造 `Survey`，自己的 `Writer` 直接提交 Move、AttackMove、DeployMcv、Harvest、TakeProduct、QueueProduction、PlaceReadyBuilding。这意味着 Controller、L2、L3、L4 对开局生产和经济没有最终所有权。整改必须是：

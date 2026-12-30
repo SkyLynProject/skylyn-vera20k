@@ -1,6 +1,6 @@
 # 职责链迁移记录
 
-来源：`cd3087b954f2bd07f415af6eff7e91a181e0ca73`。完整源码附件不变，`legacy/vera20k/` 按原相对路径保存本次选择的迁移资料。每个文件的字节数和 SHA-256 在 `legacy/source-manifest.json`。
+来源：`cd3087b954f2bd07f415af6eff7e91a181e0ca73`。`legacy/vera20k/` 曾按原相对路径保存本次选择的迁移资料；该快照已于 2026-12-26 按维护者要求移除，下表路径仅作出处。来源清单移至 `docs/evidence/legacy-source-manifest.json`；上游法律声明在 `docs/legal/VERA20K/`。
 
 ## 已实际移入 active 源码
 
