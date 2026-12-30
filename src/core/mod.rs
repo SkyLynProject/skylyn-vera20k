@@ -1,10 +1,36 @@
+pub mod assist_state;
+pub mod authority;
+pub mod budget;
 pub mod coordination;
+pub mod crate_assist;
+pub mod diagnostics;
+pub mod control_board;
 pub mod gateway;
+pub mod intent_queue;
+pub mod knowledge;
 pub mod model;
+pub mod organization;
+pub mod projection;
+pub mod recovery;
+pub mod rule_gate;
 pub mod snapshot;
+pub mod task_ledger;
+pub mod team_org;
+pub mod work_queue;
+pub use assist_state::*;
+pub use authority::*;
 pub use coordination::*;
+pub use crate_assist::*;
+pub use control_board::*;
+pub use diagnostics::*;
 pub use gateway::*;
+pub use knowledge::*;
 pub use model::*;
+pub use organization::*;
+pub use recovery::*;
+pub use rule_gate::*;
+pub use task_ledger::*;
+pub use team_org::*;
 
-#[cfg(all(feature = "migration-trace", not(target_arch = "wasm32")))]
+#[cfg(feature = "migration-trace")]
 pub(crate) mod migration_trace;

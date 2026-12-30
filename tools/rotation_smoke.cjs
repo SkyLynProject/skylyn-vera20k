@@ -1,54 +1,174 @@
-// Node 24, SDK 83628381. Synthetic client host, no game simulation.
-const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[2]));
-const me=1n<<47n, unit=71n, cell=x=>(2n<<48n)|(BigInt(x)<<16n)|10n;
-const keys=['SkyLynMoveProbe','SkyLynCancelProbe','SkyLynGroupScope','SkyLynOpening','SkyLynEconomy','SkyLynReinforce','SkyLynFront'];
-for(const scenario of ['recover','blocked','selected','busy','drop','partial','manual']){
- let t=0,calls=[],messages=[],building=0,placedAt=0,assets=[2,3,4,5,6,7],queue=0,working=true,queued=0,foot=9;
- let delivered=new Map(),serial=100, scans=0;
- for(let i=100;i<101;i++)delivered.set(i,8);
- if(scenario==='old'){delivered.set(100,8);delivered.set(101,9);serial=102}
+#!/usr/bin/env node
+// Node 24. Current client ABI + real Query layout (see smoke_client_host.cjs).
+// Synthetic JS client host, no game simulation. Exercises the current
+// non-autonomous shared-runtime rotation/withdrawal path through SkyLynFront:
+// a damaged idle tank with a nearby visible enemy must receive a FallBack
+// Move to a Host-vetted post closer to home and farther from the contact.
+// The old transport/rotation synthetic scenarios were removed with the old
+// adapter; these scenarios drive the surviving real Runtime rotation code.
+'use strict';
+const assert = require('assert');
+const H = require('./smoke_client_host.cjs');
+const {
+  standardWorld, SmokeHost, STATUS, CATEGORY, MISSION, ORDER_KIND, houseRef, cellRef, typeRef,
+  decodeRef, decodeCellRef, assertHotkeys, J, querySignature,
+} = H;
 
- const type=i=>i?(1n<<48n)|BigInt(i):0n;
- const mem=()=>new DataView(w.memory.buffer), str=(p,n)=>Buffer.from(w.memory.buffer,p,n).toString();
- function write(s,p,n,l){if(!s)return 2;const b=Buffer.from(s);if(b.length>n)return 3;new Uint8Array(w.memory.buffer,p,n).set(b);mem().setInt32(l,b.length,true);return 0}
- const host={
- client_frame:()=>t,client_budget_left:()=>500000,
- client_log(p,n){messages.push(str(p,n))},
- client_lookup(k,p,n,o){let s=str(p,n);let id=s==='gun'?1:s==='yard'?2:keys.indexOf(s)+1;if(!id)throw Error(s);mem().setInt32(o,id,true);return 0},
- client_name_of(k,id,p,n,l){return write(['','maker','yard','power','barracks','refinery','factory','miner','tank','rifle'][id],p,n,l)},
- client_rules_get(s,n,k,a,p,b,l){let v=({'tank.SpeedType':'Track','tank.MovementZone':'Crusher','tank.Primary':'gun','rifle.Primary':'gun','miner.Harvester':'yes','miner.MovementZone':'Crusher','maker.DeploysInto':'yard','yard.ConstructionYard':'yes','refinery.Refinery':'yes','barracks.Factory':'InfantryType','factory.Factory':'UnitType'})[str(s,n)+'.'+str(k,a)];return write(v,p,b,l)},
- client_action(k,r,p,n){const m=mem();messages.push(str(m.getInt32(p+56,true),m.getInt32(p+60,true)));return 0},
- client_get(r,k,out){
- let id=Number(r)-70;
- let v=({170:me,171:0,227:scenario==='disabled'?0:1,87:0,1:me,239:1,5:r===100n?(t<16?100:scenario==="drop"?80:t>=46?95:50):100,96:1,174:1,186:scenario==='group'&&id>=30?1:-1,0:type(delivered.get(Number(r))??id),2:r===200n?(scenario==='wave'?3:1):r===type(9)?0:r===type(7)||r===type(8)?1:3,197:type(foot),199:foot&&t-queued>=30?1:0,200:foot?1:0,102:50,103:20,106:1024,130:0,9:r===100n?cell(t>=31?20:24):r===200n?cell(scenario==="wave"?80:30):cell(10+id),189:type(building),191:building&&t-placedAt>=30?1:0,192:building?1:0,201:type(queue),203:queue&&t-queued>=30?1:0,204:queue?1:0,17:scenario==='cargo'?4:0,183:0,95:scenario==='fog'?0:100,226:scenario==="blocked"?1:0,242:0,214:scenario==='zone'&&r===cell(22)?2:1,82:scenario==='budget'?999:10000,26:0,181:0,12:r===77n?10:t>=16&&t<31?(scenario==='busy'?2:29):5,117:6,31:scenario==='selected'&&t>=16?1:0,19:scenario==='passengers'?1:0,241:0,184:0,124:r===type(3)?100:0,116:500})[k];
- if(v===undefined)throw Error(k);mem().setBigInt64(out,BigInt(v),true);return 0},
- client_find(q,n,out,cap,res){const m=mem();
- let a=({0:[...assets.map(i=>BigInt(i+70)),...Array.from(delivered.keys(),BigInt)],2:[cell(building?10+building:22)],3:[7,8,9].map(type)})[m.getInt32(q,true)];
- if(m.getInt32(q,true)===0&&m.getBigInt64(q+32,true)===0n){
- const clauses=new Map();for(let i=0;i<m.getInt32(q+56,true);i++)clauses.set(m.getInt32(q+68+16*i,true),m.getBigInt64(q+72+16*i,true));
- if(clauses.get(32)!==2n||clauses.get(156)!==1n)throw Error('visibility');
- const cursor=m.getBigInt64(q+48,true);
- scans++;a=cursor!==0n&&cursor!==200n||t>=31&&t<106||scenario==='hidden'||(scenario==='changed'&&scans>1)?[]:[200n]}
- a.forEach((v,i)=>m.setBigInt64(out+i*8,v,true));m.setInt32(res,a.length,true);m.setBigInt64(res+8,scenario==='partial'&&m.getBigInt64(q+32,true)===0n&&m.getInt32(q,true)===0?m.getBigInt64(q+48,true)+1n:0n,true);return 0},
- client_send_order(p,n){let m=mem(),op=m.getInt32(p,true),v=Number(m.getBigInt64(p+16,true)&0xffffn);
- if(m.getBigInt64(p+8,true)!==cell(op===4?30:20))throw Error(op);calls.push(op);return 0}
- };
- const w=new WebAssembly.Instance(mod,{'vera:client@1.0':host}).exports;
- function event(id){
-  const m=mem(); new Uint8Array(w.memory.buffer,8,160).fill(0);
-  m.setInt32(8,id?2:7,true);m.setInt32(24,id,true);
-  if(!id){m.setInt32(32,40,true);m.setInt32(36,120,true);m.setInt32(44,1016,true);m.setBigInt64(64,unit,true);m.setBigInt64(80,me,true)}
-  w.client_on_events(8,1)
- }
- w.client_on_start();
+const wasm = process.argv[2];
+if (!wasm) { console.error('usage: node rotation_smoke.cjs <skylyn_ra2_copilot.wasm>'); process.exit(2); }
 
- event(scenario==="production"?6:7);
- for(t=1;t<=151;t++){
- if(t===2 && scenario==='manual')event(0);
- if(t===2 && scenario==='withdraw')assets=assets.filter(i=>i!==6);
- if(t===700 && scenario==='loss')delivered.delete(100);
- w.client_on_render(0.016,0)
- }
- console.log(scenario,JSON.stringify(calls), messages.at(-1));
- if(scenario==='recover')require('assert').deepStrictEqual(calls,[4,0,4]);else if(scenario==='drop')require('assert').deepStrictEqual(calls,[4,0]);else require('assert').ok(!calls.includes(0));
+const me = houseRef(0);
+const FRONT = 'SkyLynFront';
+const DELEGATED = 'SkyLyn: economy, production and ground combat delegated. Ctrl+Alt+X cancels';
+
+function rotationWorld({ tankHealth = 30, tankSelected = 0, enemyVisible = true, obstructPosts = false } = {}) {
+  const w = standardWorld();
+  // Below the 1400 harvester reserve: no production purchase competes with the
+  // rotation/fallback orders this script verifies.
+  w.house(0).money = 100;
+  w.addHouse({ index: 1, name: 'Enemy', money: 0, neutral: false });
+  w.addObject({ raw: 71, type: 'GACNST', x: 10, y: 10 });
+  w.addObject({ raw: 72, type: 'GAPOWR', x: 12, y: 10 });
+  w.addObject({ raw: 73, type: 'GAREFN', x: 14, y: 10 });
+  w.addObject({ raw: 74, type: 'HARV', x: 15, y: 12, mission: MISSION.Guard });
+  w.addObject({ raw: 75, type: 'GAWEAP', x: 16, y: 10 });
+  w.addObject({ raw: 76, type: 'GAPILE', x: 18, y: 10 });
+  w.addObject({ raw: 77, type: 'HTNK', x: 17, y: 12, mission: MISSION.Guard, healthPercent: tankHealth, selected: tankSelected });
+  // E1 is healthy (no fallback posts) and carries no ground profile.
+  w.addObject({ raw: 78, type: 'E1', x: 19, y: 12, mission: MISSION.Guard });
+  // Enemy five cells east of the tank: within the 10-cell exposure radius.
+  w.addObject({ raw: 200, type: 'HTNK', x: 22, y: 12, owner: 1, visible: enemyVisible, mission: MISSION.Guard });
+  if (obstructPosts) {
+    for (const [dx, dy] of [[4, 0], [-4, 0], [0, 4], [0, -4], [3, 3], [-3, 3], [-3, -3], [3, -3]]) {
+      w.setCell(17 + dx, 12 + dy, { obstructed: 1 });
+    }
+  }
+  w.onOrder = (order) => {
+    // Host effect of an accepted Move: the unit starts moving to the cell.
+    if (order.kind === ORDER_KIND.Move && order.units.length === 1) {
+      const u = w.object(order.units[0]);
+      if (u) { u.moving = 1; u.mission = MISSION.Move; u.destination = order.target; }
+    }
+  };
+  return w;
 }
+
+function contactQueries(host) {
+  return host.queries.filter((q) => q.raw.scopeName === 'Objects' && q.raw.owner === 0n && q.raw.clauses.some((c) => c.prop === 'Relation'));
+}
+function tankMoves(w) {
+  return w.orders.filter((o) => o.kind === ORDER_KIND.Move && o.units.length === 1 && o.units[0] === 77n);
+}
+function assertContact(host) {
+  const contacts = contactQueries(host);
+  assert(contacts.length > 0, 'front contact query expected');
+  const q = contacts[0];
+  assert.strictEqual(q.raw.viewpoint, me);
+  assert.deepStrictEqual(q.raw.clauses, [
+    { kind: 'prop', prop: 'OnMap', op: 0, value: 1n },
+    { kind: 'prop', prop: 'Visible', op: 0, value: 1n },
+    { kind: 'prop', prop: 'HealthPercent', op: 4, value: 0n },
+    { kind: 'prop', prop: 'Relation', op: 0, value: 2n },
+  ]);
+  return contacts;
+}
+
+function runFallback() {
+  const w = rotationWorld();
+  const host = new SmokeHost(w, wasm).load();
+  assertHotkeys(w);
+  host.fireHotkey(FRONT);
+  host.runFrames(240);
+  assert.strictEqual(w.messages[0], DELEGATED);
+  assert(!w.messages.some((m) => /outside grant|expired|incomplete|not confirmed|withdrawal refused|advance refused/i.test(m)),
+    'rotation run stopped: ' + J(w.messages));
+  const contacts = assertContact(host);
+  assert.deepStrictEqual(contacts[0].found, ['200']);
+  const moves = tankMoves(w);
+  assert.strictEqual(moves.length, 1, 'damaged exposed tank must receive exactly one FallBack Move');
+  assert.strictEqual(moves[0].target, cellRef(13, 12),
+    'FallBack post is the candidate closer to the yard and farther from the enemy (13,12)');
+  assert.strictEqual(w.object(77n).destination, cellRef(13, 12), 'host effect of Move applied');
+  assert(moves[0].frame <= 16, 'fallback should be issued on the first survey after delegation, got frame ' + moves[0].frame);
+  // After the Move is issued the rotation rest suppresses duplicate FallBack orders.
+  assert.strictEqual(w.orders.filter((o) => o.kind === ORDER_KIND.Move).length, 1, 'one FallBack Move only');
+  console.log('fallback', J({
+    messages: w.messages, orders: w.orders.map((o) => ({ frame: o.frame, kind: o.kindName, target: o.target.toString(), units: o.units.map(String) })),
+    queries: host.queries.length, queryShapes: [...new Set(host.queries.map(querySignature))],
+  }));
+}
+
+function runBlocked() {
+  const w = rotationWorld({ obstructPosts: true });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  const contacts = assertContact(host);
+  assert.deepStrictEqual(contacts[0].found, ['200']);
+  assert.strictEqual(tankMoves(w).length, 0, 'no legal fallback post means no FallBack Move');
+  console.log('blocked', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), moves: 0 }));
+}
+
+function runHealthy() {
+  const w = rotationWorld({ tankHealth: 100 });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  assertContact(host);
+  assert.strictEqual(tankMoves(w).length, 0, 'full-health tank does not rotate (hp=1000 is not <1000)');
+  console.log('healthy', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), moves: 0 }));
+}
+
+function runSelected() {
+  const w = rotationWorld({ tankSelected: 1 });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  assertContact(host);
+  assert.strictEqual(tankMoves(w).length, 0, 'selected tank is not interruptible; no fallback');
+  console.log('selected', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), moves: 0 }));
+}
+
+function runHidden() {
+  const w = rotationWorld({ enemyVisible: false });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  const contacts = assertContact(host);
+  assert.deepStrictEqual(contacts[0].found, [], 'hidden enemy is not a contact');
+  assert.strictEqual(tankMoves(w).length, 0, 'no visible threat/drop means no fallback');
+  console.log('hidden', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), moves: 0 }));
+}
+
+function runDrop() {
+  const w = rotationWorld();
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  const before = w.orders.length;
+  host.runFrames(30);
+  assert.strictEqual(tankMoves(w).length, 1, 'first survey issues fallback before the contact disappears');
+  const enemy = w.object(200n);
+  enemy.visible = false;
+  host.runFrames(120);
+  assert.strictEqual(tankMoves(w).length, 1, 'dropping the contact must not issue a second fallback for the resting tank');
+  console.log('drop', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), moves: tankMoves(w).length }));
+}
+
+function runManual() {
+  const w = rotationWorld();
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(1);
+  host.simEvent({ kind: 1016, id: 0, house: me, subject: 77 });
+  const qAtCancel = host.queries.length;
+  host.runFrames(90);
+  assert(w.messages.includes('SkyLyn: player control'), 'manual COMMANDED must cancel rotation run');
+  assert.strictEqual(host.queries.length, qAtCancel);
+  assert(!tankMoves(w).some((o) => o.frame > 1), 'no fallback after manual takeover');
+  console.log('manual', J({ messages: w.messages, moves: tankMoves(w).length }));
+}
+
+const runners = { fallback: runFallback, blocked: runBlocked, healthy: runHealthy, selected: runSelected, hidden: runHidden, drop: runDrop, manual: runManual };
+const names = process.argv[3] ? [process.argv[3]] : Object.keys(runners);
+for (const n of names) { assert(runners[n], 'unknown scenario ' + n); runners[n](); }
+console.log('rotation_smoke: PASS (' + names.join(', ') + ')');

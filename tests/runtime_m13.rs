@@ -44,6 +44,7 @@ fn census(cash: i64) -> HostSnapshot {
         allowed: assets.iter().map(|a| (a.id, Domain::Production)).collect(),
     };
     HostSnapshot {
+        native_production: None,
         stamp: snapshot::SnapshotStamp {
             tick: 1,
             revision: 1,
@@ -155,6 +156,7 @@ fn m13_live_place(defense:bool) {
     let a=f.assets.iter_mut().find(|a|a.id==wrong).unwrap();a.cell=CellKey(99);
     f.own_pages=0;advance_tick(&mut f,15);assert_ne!(r.advance(&f,&mut s),Report::Observed);
     f.own_pages=1;advance_tick(&mut f,15);
+    r.object_deployed(f.now, 91, None, true);
     assert_eq!(r.advance(&f,&mut s),Report::Observed);
     assert_eq!(s.0.len(),1);
 }
@@ -210,13 +212,13 @@ fn m13_wallet_uses_net_drawdown_and_resets_on_gap(){
 fn m13_stalled_miner_requires_continuous_empty_harvest_and_cooldown(){
     use skylyn::ra2::runtime::{economy_ops::{Frame,MinerSample},service::Field};
     let mut f=census(0);let a=f.assets.iter_mut().find(|a|a.role==Role::Truck).unwrap();
-    a.ready=false;let miner=MinerSample{id:a.id,ty:a.ty,at:a.cell,stalled:true};
+    a.ready=false;let miner=MinerSample{id:a.id,ty:a.ty,at:a.cell,stalled:true,cargo:0,destination:0,distance:None};
     f.auth.allowed.insert((miner.id,Domain::Forces));
     f.district.as_mut().unwrap().fields.insert(miner.id,((1,1),vec![Field{cell:CellKey(66),xy:(3,3),haul:3,workers:0}]));
     let mut r=Runtime::new(1,1,1);let mut s=Orders::default();
     for n in 0..=20{
         if n>0{advance_tick(&mut f,15);}
-        f.aux_production.economy=Some(Frame{at:f.now,alternate_income:false,miners:vec![miner]});
+        f.aux_production.economy=Some(Frame{at:f.now,alternate_income:false,miners:vec![miner],..Default::default()});
         r.advance(&f,&mut s);
         if n<20{assert!(s.0.is_empty());}
     }
@@ -244,7 +246,7 @@ fn m13_repair_quote_reserve_and_departure(){
     let q=Quote{tick:f.now,patient:Identity{id:patient,ty:50},from,hp:200,strength:400,
         depot:Identity{id:depot,ty:40},location,reserve:320,backup:None};
     f.aux_production.theater=Some(theater::Frame{at:f.now,contacts_complete:true,fighters_complete:true,..Default::default()});
-    f.aux_production.maintenance=Some(m::Frame{at:f.now,quote:Some(q),observation:None});
+    f.aux_production.maintenance=Some(m::Frame{at:f.now,quote:Some(q),observation:None,..Default::default()});
     assert!(q.valid(&f));
     f.auth.allowed.remove(&(depot,Domain::Production));assert!(!q.valid(&f));f.auth.allowed.insert((depot,Domain::Production));
     let mut r=Runtime::new(1,1,1);let mut s=Orders::default();
@@ -253,7 +255,8 @@ fn m13_repair_quote_reserve_and_departure(){
     for (hp,at,entering,departed) in [(250,location,true,false),(400,location,true,false),(400,from,false,true)]{
         advance_tick(&mut f,15);f.aux_production.theater.as_mut().unwrap().at=f.now;
         f.aux_production.maintenance=Some(m::Frame{at:f.now,quote:None,observation:Some(Observation{
-            tick:f.now,patient:q.patient,depot:q.depot,at,hp,strength:400,entering,directed:entering})});
+            tick:f.now,patient:q.patient,depot:q.depot,at,hp,strength:400,entering,directed:entering,
+            service_clear:!entering}),..Default::default()});
         let report=r.advance(&f,&mut s);
         if departed{assert_eq!(report,Report::Observed);assert_eq!(r.committed(),0);}
         else{assert_ne!(report,Report::Observed);assert_eq!(r.committed(),320);}
@@ -274,4 +277,157 @@ fn m13_facilities_classify_by_positive_rule_capability(){
     assert_eq!(classify("IND",true,-30,read,|_|None),Some(Role::Building(Item::IndustrialPlant)));
     assert_eq!(classify("ROBOT",true,-30,read,|_|None),Some(Role::Building(Item::RobotControl)));
     assert_ne!(classify("FALSE",true,-30,read,|_|None),Some(Role::Building(Item::RobotControl)));
+}
+
+#[test]
+fn round06_mixed_base_accepts_current_ore_evidence(){
+    let mut f=census(0);
+    let bays=f.assets.iter().filter(|a|a.ready&&a.role==Role::Building(Item::Refinery))
+        .map(|a|a.id).collect();
+    f.district.as_mut().unwrap().ore=Some(OreEvidence{at:f.now,bays,lower_stock:120,mean_distance:8,complete:false});
+    let mut r=Runtime::new(1,1,1);
+    r.advance(&f,&mut Orders::default());
+    assert!(!r.needs_ore_survey(&f.assets,f.now));
+    assert!(r.needs_ore_survey(&f.assets,f.now+300));
+}
+
+#[test]
+fn round06_runtime_memory_requires_current_frame_and_observed_zero(){
+    use skylyn::ra2::{l0::ore::OreObservation,runtime::economy_ops::Frame};
+    let mut f=census(0);
+    let mut r=Runtime::new(1,1,1);
+    let mut sink=Orders::default();
+    f.aux_production.economy=Some(Frame{at:f.now,ore_observations:vec![OreObservation{xy:(12,13),units:6}],..Default::default()});
+    r.advance(&f,&mut sink);
+    assert_eq!(r.ore_memory().nearby(f.now,(12,13),1,4),vec![(12,13)]);
+    advance_tick(&mut f,15);
+    f.aux_production.economy.as_mut().unwrap().ore_observations[0].units=0;
+    // Stale frame must not erase the sighting.
+    r.advance(&f,&mut sink);
+    assert_eq!(r.ore_memory().nearby(f.now,(12,13),1,4),vec![(12,13)]);
+    advance_tick(&mut f,15);
+    f.aux_production.economy.as_mut().unwrap().at=f.now;
+    r.advance(&f,&mut sink);
+    assert!(r.ore_memory().nearby(f.now,(12,13),1,4).is_empty());
+}
+
+#[test]
+fn round11_repair_reserve_survives_uncertain_or_linked_service(){
+    use skylyn::ra2::runtime::{maintenance::{self as m,Quote,Observation},
+        theater,front::rotation::Post,specialist::Identity,Report,
+        production::{Facts,FactoryFact}};
+    struct TicketSink(Vec<Order>,NativeTicket);
+    impl CommandSink<Order> for TicketSink{
+        fn submit(&mut self,_:ActorId,_:&Order)->bool{panic!("ticketed submission required")}
+        fn submit_with_ticket(&mut self,_:ActorId,o:&Order)->(bool,Option<NativeTicket>){
+            self.0.push(*o);(true,Some(self.1))
+        }
+    }
+    let mut f=census(10000);
+    f.native_production=Some(Facts([FactoryFact::Empty;6]));
+    f.native_land=Some((Line::Empty,Line::Empty));
+    f.district.as_mut().unwrap().roster.as_mut().unwrap().choices.clear();
+    add_asset(&mut f,36,Role::Truck);
+    let depot=add_asset(&mut f,40,Role::Building(Item::Repair));
+    let patient=ActorId{session:1,native:50,incarnation:50};
+    f.own_handles.push(50);f.own_types.push((patient,50));f.auth.allowed.insert((patient,Domain::Forces));
+    let from=Post{cell:CellKey(50),xy:(10,10)};let location=Post{cell:CellKey(40),xy:(12,10)};
+    let q=Quote{tick:f.now,patient:Identity{id:patient,ty:50},from,hp:200,strength:400,
+        depot:Identity{id:depot,ty:40},location,reserve:320,backup:None};
+    f.aux_production.theater=Some(theater::Frame{at:f.now,contacts_complete:true,fighters_complete:true,..Default::default()});
+    f.aux_production.maintenance=Some(m::Frame{at:f.now,quote:Some(q),observation:None,..Default::default()});
+    let ticket=NativeTicket{owner:42,key:1u64<<32};
+    let mut r=Runtime::new(1,1,1);let mut s=TicketSink(vec![],ticket);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0,[Order::RepairVehicle{q}]);assert_eq!(r.committed(),320);
+    let sample=|now,clear|m::Frame{at:now,quote:None,observation:Some(Observation{
+        tick:now,patient:q.patient,depot:q.depot,at:q.from,hp:q.hp,strength:q.strength,
+        entering:false,directed:false,service_clear:clear}),..Default::default()};
+    advance_tick(&mut f,15);f.aux_production.maintenance=Some(sample(f.now,true));
+    r.advance(&f,&mut s);assert_eq!(r.committed(),320);
+    let refusal=NativeDispatchReceipt{ticket,tick:17,state:NativeDispatchState::ReceiverResults,
+        requested:1,applied:0,refused:1,product_entity:None};
+    assert!(r.dispatch_receipt(refusal));
+    advance_tick(&mut f,15);f.aux_production.maintenance=Some(sample(f.now,false));
+    r.advance(&f,&mut s);assert_eq!(r.committed(),320);
+    advance_tick(&mut f,15);f.aux_production.maintenance=Some(sample(f.now,true));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.committed(),0);assert!(r.repair_interest().is_none());
+    assert_eq!(s.0.len(),1);
+}
+
+
+#[test]
+fn round13_detached_repair_refusal_releases_reserve_only_with_current_witness(){
+    use skylyn::ra2::runtime::{maintenance::{self as m,Quote,Observation},
+        theater,front::rotation::Post,specialist::Identity,Report,
+        production::{Facts,FactoryFact}};
+    struct TicketSink(Vec<Order>,NativeTicket);
+    impl CommandSink<Order> for TicketSink{
+        fn submit(&mut self,_:ActorId,_:&Order)->bool{panic!("ticketed submission required")}
+        fn submit_with_ticket(&mut self,_:ActorId,o:&Order)->(bool,Option<NativeTicket>){
+            self.0.push(*o);(true,Some(self.1))
+        }
+    }
+    let mut f=census(10000);
+    f.native_production=Some(Facts([FactoryFact::Empty;6]));
+    f.native_land=Some((Line::Empty,Line::Empty));
+    f.district.as_mut().unwrap().roster.as_mut().unwrap().choices.clear();
+    add_asset(&mut f,36,Role::Truck);
+    let depot=add_asset(&mut f,40,Role::Building(Item::Repair));
+    let patient=ActorId{session:1,native:50,incarnation:50};
+    f.own_handles.push(50);f.own_types.push((patient,50));f.auth.allowed.insert((patient,Domain::Forces));
+    let from=Post{cell:CellKey(50),xy:(10,10)};let location=Post{cell:CellKey(40),xy:(12,10)};
+    let q=Quote{tick:f.now,patient:Identity{id:patient,ty:50},from,hp:200,strength:400,
+        depot:Identity{id:depot,ty:40},location,reserve:320,backup:None};
+    f.aux_production.theater=Some(theater::Frame{at:f.now,contacts_complete:true,fighters_complete:true,..Default::default()});
+    f.aux_production.maintenance=Some(m::Frame{at:f.now,quote:Some(q),observation:None,..Default::default()});
+    let ticket=NativeTicket{owner:42,key:1u64<<32};
+    let mut r=Runtime::new(1,1,1);let mut s=TicketSink(vec![],ticket);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0,[Order::RepairVehicle{q}]);assert_eq!(r.committed(),320);
+    let suspended=r.suspend_production();
+    let mut r=Runtime::new(2,2,2);
+    r.restore_production(suspended);
+    assert_eq!(r.detached_len(),1);
+    assert_eq!(r.committed(),0);
+    assert!(!r.active_pending(CommandScope::VehicleRepair));
+    assert!(r.detached_pending(CommandScope::VehicleRepair));
+    assert_eq!(r.detached_attempt_state(patient),Some(AttemptState::Sent));
+    assert_eq!(r.detached_reserved(),320);
+    assert!(r.detached_history_len()>=1);
+    assert!(r.repair_interest().is_none());
+    let fresh=|mut a:ActorId|{a.session=2;a.incarnation+=1000;a};
+    for a in &mut f.assets{a.id=fresh(a.id);}
+    for (id,_) in &mut f.own_types{*id=fresh(*id);}
+    f.auth.allowed=f.auth.allowed.iter().map(|(id,d)|(fresh(*id),*d)).collect();
+    f.auth.epoch=2;
+    let patient=Identity{id:fresh(q.patient.id),ty:q.patient.ty};
+    let depot=Identity{id:fresh(q.depot.id),ty:q.depot.ty};
+    let sample=|now,clear|m::Frame{at:now,quote:None,observation:Some(Observation{
+        tick:now,patient,depot,at:q.from,hp:q.hp,strength:q.strength,
+        entering:false,directed:false,service_clear:clear}),..Default::default()};
+    advance_tick(&mut f,15);f.aux_production.maintenance=Some(sample(f.now,true));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);assert_eq!(r.committed(),0);
+    let refusal=NativeDispatchReceipt{ticket,tick:17,state:NativeDispatchState::ReceiverResults,
+        requested:1,applied:0,refused:1,product_entity:None};
+    // The old ticket settles only the detached archive, never current budget.
+    assert!(r.dispatch_receipt(refusal));
+    assert_eq!(r.detached_attempt_state(patient),Some(AttemptState::NativeDispatchRefused));
+    assert_eq!(r.committed(),0);
+    advance_tick(&mut f,15);f.aux_production.maintenance=Some(sample(f.now,false));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);assert_eq!(r.committed(),0);
+    advance_tick(&mut f,15);
+    let mut old=sample(f.now,true);
+    old.observation.as_mut().unwrap().patient=q.patient;
+    f.aux_production.maintenance=Some(old);
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);assert_eq!(r.committed(),0);
+    advance_tick(&mut f,15);f.aux_production.maintenance=Some(sample(f.now,true));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.committed(),0);assert!(r.repair_interest().is_none());
+    assert_eq!(r.detached_len(),1);
+    assert!(r.detached_pending(CommandScope::VehicleRepair));
+    assert_eq!(r.detached_attempt_state(patient),Some(AttemptState::NativeDispatchRefused));
+    assert_eq!(r.detached_reserved(),320);
+    assert_eq!(s.0.len(),1);
 }

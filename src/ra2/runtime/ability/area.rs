@@ -1,6 +1,6 @@
 //! M18 area evidence, advisory hazard windows and post-launch witnesses.
 //! A complete visible query is not a complete enemy/allied census.
-use super::{Kind,Quote};
+use super::{ChronoMember,Kind,Quote};
 use super::super::{HostSnapshot,Role,theater::Frame as Theater,mobility::{self as m,Contact},front::rotation::Post};
 use crate::{core::*,ra2::l0::plan_policy::BuildPlanItem as Item};
 use std::collections::{BTreeMap,BTreeSet};
@@ -42,8 +42,11 @@ impl Profile{
                 &&(300..=3600).contains(&self.hold)&&self.payload.is_empty();
         }
         match self.kind{
-            Kind::Curtain=>self.reach==1&&self.guard==2&&self.hold==0&&self.payload.is_empty(),
-            Kind::Shield=>self.reach<=16&&self.guard==self.reach&&self.hold==0&&self.payload.is_empty(),
+            // Curtain/Shield carry the native protection duration in hold
+            // when the host proved one (0 retains the legacy activation-only
+            // fixture, where no protection window can be witnessed).
+            Kind::Curtain=>self.reach==1&&self.guard==2&&self.hold<=3600&&self.payload.is_empty(),
+            Kind::Shield=>self.reach<=16&&self.guard==self.reach&&self.hold<=3600&&self.payload.is_empty(),
             Kind::Reveal=>self.reach<=10&&self.guard==self.reach&&self.hold==0&&self.payload.is_empty(),
             Kind::Delivery=>self.reach==1&&self.guard==8&&self.hold==0
                 &&!self.payload.is_empty()&&self.payload.len()<=3
@@ -132,7 +135,8 @@ impl Proof{
                 // organics, enemies, neutrals, uncertain ground or passengers.
                 let mut n=0;let mut pressure=0;
                 for r in self.rows.iter().filter(|r|direct(r)){
-                    if r.side!=Side::Own||r.class!=Class::Vehicle||!r.mech||r.hp.saturating_mul(100)<r.strength.saturating_mul(35)
+                    if r.side!=Side::Own||r.class!=Class::Vehicle||!r.mech||r.immune
+                        ||r.hp.saturating_mul(100)<r.strength.saturating_mul(35)
                         ||protected.contains(&r.raw){return None;}
                     n+=1;if r.attacking{pressure+=1;}
                 }
@@ -195,14 +199,33 @@ pub struct Arrival{pub raw:i64,pub ty:i64,pub at:Post,pub class:Class}
 pub struct WatchRequest{
     pub sent:Tick,pub kind:Kind,pub center:Post,pub cells:Vec<Post>,
     pub payload:Vec<(i64,u8)>,pub reach:u16,
+    /// Exact cohort expectation for a two-stage Chronosphere warp. None for
+    /// every ordinary ability watch.
+    pub chrono:Option<ChronoExpectation>,
+    /// Expected own actor raws for a proven Curtain/Shield protection window
+    /// (empty for every single-shot power and legacy fixture).
+    pub protect:Vec<i64>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ChronoExpectation{
+    pub warp_type_id:i32,pub source:Post,pub destination:Post,
+    pub members:Vec<ChronoMember>,
 }
 #[derive(Clone,Debug,Default)]
 pub struct Sample{
     pub sent:Tick,pub at:Tick,pub visible_cells:Vec<Post>,pub arrivals:Vec<Arrival>,
     pub arrivals_complete:bool,pub contacts:Vec<Contact>,pub storm_active:Option<bool>,
+    /// Two-stage Chronosphere arrivals: own cohort members observed at their
+    /// exact planned landing cells in this sample, and whether every planned
+    /// member was positively checked (not merely omitted from a partial scan).
+    pub chrono_arrivals:Vec<Arrival>,pub chrono_arrivals_complete:bool,
+    /// Own-only Protection (Iron Curtain / Force Shield) witness: actor raw
+    /// and remaining native invulnerability frames, with whether every
+    /// expected actor was positively read.
+    pub protected:Vec<(i64,i64)>,pub protected_complete:bool,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Effect{ActivationOnly,VisibilityGain(u8),LocalDamageObserved(u8),MatchedArrival(u8),LocalArrivalObserved(u8),StormObserved,Unverified}
+pub enum Effect{ActivationOnly,VisibilityGain(u8),LocalDamageObserved(u8),MatchedArrival(u8),LocalArrivalObserved(u8),StormObserved,ProtectionObserved(u8),Unverified}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Outcome{pub sent:Tick,pub launched:Tick,pub at:Tick,pub kind:Kind,pub center:Post,pub effect:Effect}
 #[derive(Clone,Debug)]
@@ -229,6 +252,19 @@ impl Watch{
                     .then_some(self.request.payload.iter().map(|&(_,n)|n).sum::<u8>())
             }else{let n:usize=counts.values().sum();(n>0).then_some(n.min(255) as u8)};
             if let Some(n)=n{result=Some(if self.request.kind==Kind::Delivery{Effect::MatchedArrival(n)}else{Effect::LocalArrivalObserved(n)});}
+        }else if matches!(self.request.kind,Kind::Curtain|Kind::Shield)&&!self.request.protect.is_empty(){
+            if s.protected_complete{
+                let n=self.request.protect.iter().filter(|raw|s.protected.iter().any(|(r,left)|r==*raw&&*left>0)).count();
+                if n==self.request.protect.len(){result=Some(Effect::ProtectionObserved(n.min(255) as u8));}
+            }
+        }else if self.request.kind==Kind::Chrono{
+            if let Some(x)=self.request.chrono.as_ref()
+                && s.chrono_arrivals_complete&&!x.members.is_empty()
+                && x.members.iter().all(|m|s.chrono_arrivals.iter().any(|a|
+                    a.raw==m.raw&&a.ty==m.ty&&a.at==m.landing))
+            {
+                result=Some(Effect::MatchedArrival(x.members.len().min(255) as u8));
+            }
         }else if self.request.kind.destructive(){
             let count=self.targets.iter().filter(|r|s.contacts.iter().any(|c|
                 c.id==r.raw&&c.ty==r.ty&&c.hp>0&&c.hp<r.hp&&m::distance(c.at,self.request.center)<=self.request.reach)).count();
@@ -236,5 +272,78 @@ impl Watch{
             else if self.request.kind==Kind::Storm&&s.storm_active==Some(true){result=Some(Effect::StormObserved);}
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod chrono_watch_tests {
+    use super::*;
+    use crate::ra2::CellKey;
+    fn p(x:u16,y:u16)->Post{Post{cell:CellKey(1+i64::from(x)+512*i64::from(y)),xy:(x,y)}}
+    fn watch()->Watch{
+        let members=vec![ChronoMember{raw:2,ty:102,origin:p(20,20),landing:p(40,40)},
+            ChronoMember{raw:3,ty:103,origin:p(21,20),landing:p(41,40)}];
+        Watch{request:WatchRequest{sent:5,kind:Kind::Chrono,center:p(40,40),cells:vec![],
+                payload:vec![],reach:0,protect:vec![],chrono:Some(ChronoExpectation{warp_type_id:5,
+                    source:p(20,20),destination:p(40,40),members})},
+            launched:6,until:186,before:BTreeSet::new(),arrivals_tracked:false,targets:vec![]}
+    }
+    fn arrival(raw:i64,ty:i64,at:Post)->Arrival{Arrival{raw,ty,at,class:Class::Vehicle}}
+    #[test]
+    fn chrono_witness_requires_every_exact_member_and_complete_sample(){
+        let w=watch();
+        let full=vec![arrival(2,102,p(40,40)),arrival(3,103,p(41,40))];
+        assert_eq!(w.observe(&Sample{sent:5,at:10,chrono_arrivals:full.clone(),
+            chrono_arrivals_complete:true,..Default::default()},10),Some(Effect::MatchedArrival(2)));
+        // A partial or incomplete sample is not an arrival.
+        assert_eq!(w.observe(&Sample{sent:5,at:10,chrono_arrivals:full[..1].to_vec(),
+            chrono_arrivals_complete:true,..Default::default()},10),None);
+        assert_eq!(w.observe(&Sample{sent:5,at:10,chrono_arrivals:full.clone(),
+            chrono_arrivals_complete:false,..Default::default()},10),None);
+        // Wrong landing cell or swapped type never matches the exact plan.
+        let wrong=vec![arrival(2,102,p(40,40)),arrival(3,103,p(42,40))];
+        assert_eq!(w.observe(&Sample{sent:5,at:10,chrono_arrivals:wrong,
+            chrono_arrivals_complete:true,..Default::default()},10),None);
+        let wrong=vec![arrival(2,102,p(40,40)),arrival(3,999,p(41,40))];
+        assert_eq!(w.observe(&Sample{sent:5,at:10,chrono_arrivals:wrong,
+            chrono_arrivals_complete:true,..Default::default()},10),None);
+        // Bound to the exact send tick and post-launch window.
+        assert_eq!(w.observe(&Sample{sent:4,at:10,chrono_arrivals:full.clone(),
+            chrono_arrivals_complete:true,..Default::default()},10),None);
+        assert_eq!(w.observe(&Sample{sent:5,at:6,chrono_arrivals:full.clone(),
+            chrono_arrivals_complete:true,..Default::default()},6),None);
+        assert_eq!(w.observe(&Sample{sent:5,at:187,chrono_arrivals:full,
+            chrono_arrivals_complete:true,..Default::default()},187),None);
+    }
+    fn protection_watch(kind:Kind,protect:Vec<i64>)->Watch{
+        Watch{request:WatchRequest{sent:5,kind,center:p(43,50),cells:vec![],
+                payload:vec![],reach:1,chrono:None,protect},
+            launched:6,until:692,before:BTreeSet::new(),arrivals_tracked:false,targets:vec![]}
+    }
+    #[test]
+    fn protection_witness_requires_every_expected_actor_and_complete_sample(){
+        let w=protection_watch(Kind::Curtain,vec![2,3]);
+        let full=vec![(2,598),(3,597)];
+        assert_eq!(w.observe(&Sample{sent:5,at:10,protected:full.clone(),
+            protected_complete:true,..Default::default()},10),Some(Effect::ProtectionObserved(2)));
+        // One missing or expired actor is not protection of the cohort.
+        assert_eq!(w.observe(&Sample{sent:5,at:10,protected:full[..1].to_vec(),
+            protected_complete:true,..Default::default()},10),None);
+        assert_eq!(w.observe(&Sample{sent:5,at:10,protected:vec![(2,598),(3,0)],
+            protected_complete:true,..Default::default()},10),None);
+        // An incomplete read is never a positive witness.
+        assert_eq!(w.observe(&Sample{sent:5,at:10,protected:full.clone(),
+            protected_complete:false,..Default::default()},10),None);
+        // Wrong sample tick, pre-launch time and past-window time never count.
+        assert_eq!(w.observe(&Sample{sent:4,at:10,protected:full.clone(),
+            protected_complete:true,..Default::default()},10),None);
+        assert_eq!(w.observe(&Sample{sent:5,at:6,protected:full.clone(),
+            protected_complete:true,..Default::default()},6),None);
+        assert_eq!(w.observe(&Sample{sent:5,at:693,protected:full,
+            protected_complete:true,..Default::default()},693),None);
+        // A single-target Force Shield witness provides the one expected core.
+        let single=protection_watch(Kind::Shield,vec![1]);
+        assert_eq!(single.observe(&Sample{sent:5,at:10,protected:vec![(1,380)],
+            protected_complete:true,..Default::default()},10),Some(Effect::ProtectionObserved(1)));
     }
 }

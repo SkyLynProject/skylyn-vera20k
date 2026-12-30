@@ -103,6 +103,12 @@ impl IdentityLedger {
         if self.gap{return None;}
         self.own.get(&handle).copied()
     }
+    /// Live observed actor incarnations, including own objects temporarily in
+    /// native limbo. Manual holds are pruned only against this complete set.
+    pub fn actors(&self) -> BTreeSet<ActorId> {
+        if self.gap { return BTreeSet::new(); }
+        self.own.values().map(|entry| entry.id).collect()
+    }
 
     pub fn observe(
         self: &mut Self,
@@ -148,5 +154,67 @@ impl IdentityLedger {
         self.stamp = Some(stamp.clone());
         self.gap=false;
         Ok(stamp)
+    }
+}
+
+#[cfg(test)]
+mod round21_snapshot_tests {
+    use super::*;
+    #[test]
+    fn scan_rejects_partial_invalid_or_repeated_pages() {
+        let mut calls = 0;
+        let complete = scan::<2>(4, |cursor, out| {
+            calls += 1;
+            match cursor {
+                0 => { out[0] = 10; out[1] = 11; Ok((2, 11)) }
+                11 => { out[0] = 12; Ok((1, 0)) }
+                _ => Err(Incomplete::Host),
+            }
+        });
+        let pages = complete.pages;
+        assert_eq!(complete.complete(), Ok(vec![10, 11, 12]));
+        assert_eq!(pages, 2);
+        let partial = scan::<2>(1, |_, out| { out[0] = 1; Ok((1, 1)) });
+        assert_eq!(partial.complete(), Err(Incomplete::PageLimit));
+        let duplicate = scan::<2>(2, |cursor, out| {
+            if cursor == 0 { out[0] = 1; out[1] = 2; Ok((2, 2)) }
+            else { out[0] = 2; Ok((1, 0)) }
+        });
+        assert_eq!(duplicate.complete(), Err(Incomplete::InvalidPage));
+        assert_eq!(calls, 2, "scan calls the page reader once per consumed page");
+    }
+    #[test]
+    fn identity_reallocates_after_gap_and_forgets_only_removed_handles() {
+        let mut ledger = IdentityLedger::default();
+        let first = ledger.observe(9, 1, 1, [(5, 100), (6, 100)]).unwrap();
+        let id5 = ledger.own(5).unwrap().id;
+        assert_eq!(first.revision, 1);
+        assert_eq!(ledger.observe(9, 2, 3, [(5, 100)]), Err(Incomplete::ClockChanged));
+        let second = ledger.observe(9, 2, 2, [(5, 100)]).unwrap();
+        assert_eq!(second.revision, 2);
+        assert_eq!(ledger.own(5).unwrap().id, id5, "same session/type stays continuous");
+        assert!(ledger.own(6).is_none(), "removed handle loses command authority");
+        ledger.mark_gap();
+        assert!(ledger.own(5).is_none());
+        ledger.observe(9, 3, 3, [(5, 100)]).unwrap();
+        let refreshed = ledger.own(5).unwrap().id;
+        assert_ne!(refreshed, id5, "gap withholds old command identity");
+        assert_eq!(refreshed.native, 5);
+        assert_eq!(refreshed.session, 9);
+    }
+    #[test]
+    fn actors_keeps_limbo_observations_and_hides_identities_during_gap() {
+        let mut ledger = IdentityLedger::default();
+        ledger.observe(9, 1, 1, [(5, 100), (6, 100)]).unwrap();
+        let ids = ledger.actors();
+        assert_eq!(ids.len(), 2);
+        // Host includes owned-alive limbo objects in owned_rows, so observing
+        // the same handle/type preserves its ActorId across absence from roster.
+        ledger.observe(9, 2, 2, [(5, 100), (6, 100)]).unwrap();
+        assert_eq!(ledger.actors(), ids);
+        ledger.mark_gap();
+        assert!(ledger.actors().is_empty(), "gap withholds identities from hold pruning");
+        ledger.observe(9, 3, 3, [(5, 100)]).unwrap();
+        assert_eq!(ledger.actors().len(), 1);
     }
 }

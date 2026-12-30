@@ -184,3 +184,33 @@ fn failed_replacement_leaves_original_leases_intact() {
     assert_eq!(c.holder(&Resource::Actor(b)),Some(second));
     assert_eq!(c.task(first).unwrap().state,TaskState::Assigned);
 }
+
+#[test]
+fn round10_unreviewed_deadline_releases_only_the_task_lease(){
+    let a=actor(1);let mut c=Coordinator::default();
+    let authority=auth(&[a]);
+    let id=c.assign(spec(a),&authority,0).unwrap();
+    let empty=std::collections::BTreeMap::new();
+    c.reconcile_lifetimes(&empty,1,40);
+    assert_eq!(c.holder(&Resource::Actor(a)),Some(id));
+    c.reconcile_lifetimes(&empty,1,100);
+    assert_eq!(c.task(id).unwrap().state,TaskState::Paused);
+    assert_eq!(c.task(id).unwrap().end,Some(EndReason::Deadline));
+    assert_eq!(c.holder(&Resource::Actor(a)),None);
+    assert_eq!(c.task(id).unwrap().observed_at,100);
+}
+
+#[test]
+fn round10_changed_incarnation_retires_old_lease_not_new_owner(){
+    let a=actor(1);let b=ActorId{incarnation:1,..a};
+    let authority=auth(&[a,b]);
+    let mut c=Coordinator::default();
+    let old=c.assign(spec(a),&authority,0).unwrap();
+    let current=c.assign(spec(b),&authority,1).unwrap();
+    c.reconcile_lifetimes(&[(b.native,b)].into(),1,2);
+    assert_eq!(c.task(old).unwrap().end,Some(EndReason::AuthorityLost));
+    assert_eq!(c.task(old).unwrap().state,TaskState::Cancelled);
+    assert_eq!(c.holder(&Resource::Actor(b)),Some(current));
+    c.observe_revision(old,1,Evidence::Satisfied,3);
+    assert_eq!(c.holder(&Resource::Actor(b)),Some(current));
+}

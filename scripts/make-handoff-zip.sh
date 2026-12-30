@@ -3,7 +3,7 @@
 #
 # 用法：
 #   scripts/make-handoff-zip.sh [<repo-url>] [<输出目录>]
-# 默认 repo-url 为 https://github.com/HaoJun0823/skylyn-vera20k.git，输出到当前目录。
+# 默认 repo-url 为 https://github.com/SkyLynProject/skylyn-vera20k.git，输出到当前目录。
 #
 # 产物：
 #   skylyn-vera20k-full-<YYYYmmdd-HHMMSS>.zip
@@ -15,7 +15,7 @@
 #   - 打包用 python (zipfile)，Windows/MSYS 下无需额外 zip 工具。
 set -euo pipefail
 
-REPO_URL="${1:-https://github.com/HaoJun0823/skylyn-vera20k.git}"
+REPO_URL="${1:-https://github.com/SkyLynProject/skylyn-vera20k.git}"
 OUT_DIR="${2:-.}"
 
 command -v git >/dev/null 2>&1 || { echo "缺少 git" >&2; exit 1; }

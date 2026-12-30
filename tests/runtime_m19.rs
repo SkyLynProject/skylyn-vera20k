@@ -110,11 +110,11 @@ fn fixture(now:Tick,actor_hp:u16)->HostSnapshot{
     let assets=[asset(1,Role::Yard,p(10,10)),asset(2,Role::Building(Item::Power),p(11,10)),
         asset(3,Role::Building(Item::Barracks),p(11,11)),bay(4,12),asset(5,Role::Building(Item::Weapons),p(12,11)),
         asset(6,Role::Truck,p(14,10))].to_vec();
-    let actor=Fighter{id:id(20),ty:220,at:p(40,10),domain:TargetDomain::Land,hp:actor_hp,cost:1200,idle:true,attacking:false};
+    let actor=Fighter{id:id(20),ty:220,at:p(40,10),domain:TargetDomain::Land,hp:actor_hp,cost:1200,strength:1200,idle:true,attacking:false};
     let home=Core{id:id(1),ty:101,at:p(10,10),role:Role::Yard};
     let mut own_types=assets.iter().map(|a|(a.id,a.ty)).collect::<Vec<_>>();own_types.push((actor.id,actor.ty));
     let auth=Authority{epoch:1,allowed:own_types.iter().flat_map(|(id,_)|[(*id,Domain::Forces),(*id,Domain::Production)]).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:now,revision:now,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:now,revision:now,host_generation:Fact::Unknown},
         own_handles:own_types.iter().map(|(a,_)|a.native).collect(),own_types,own_pages:1,auxiliary:AuxiliaryLines::default(),
         native_land:None,defense:Default::default(),aux_production:Default::default(),autonomous:true,power:Some(100),
         now,auth,assets,offers:vec![],cash:8000,line:Line::Empty,site:None,front:None,district:None};
@@ -225,7 +225,13 @@ fn rally_fixture()->(HostSnapshot,Runtime,Sink){
     let (mut f,mut r,mut s)=rally_fixture();gm(&mut f).sight=vec![p(50,50)];
     r.advance(&f,&mut s);assert_eq!(r.long_game_priority(),vec![id(20)]);
     let old=r.suspend_production();let mut next=Runtime::new(331,2,2);next.restore_production(old);
-    assert_eq!(next.long_game_recent(331),vec![p(50,50)]);assert!(next.long_game_priority().is_empty());
+    // Old coordinate coverage is detached with the old session and cannot
+    // seed current long-game/regroup decisions.
+    assert_eq!(next.detached_len(),1);
+    assert_eq!(next.committed(),0);
+    assert_eq!(next.detached_reserved(),0);
+    assert!(next.long_game_recent(331).is_empty());
+    assert!(next.long_game_priority().is_empty());
     assert!(next.long_game_ore_status(331).is_empty());
 }
 #[test]fn stale_m19_frame_does_not_refresh_coverage(){

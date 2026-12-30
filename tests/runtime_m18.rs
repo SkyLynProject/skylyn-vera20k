@@ -32,7 +32,7 @@ fn fixture(kind:Kind)->HostSnapshot{
     let q=Quote{kind,at:1,provider:id(5),provider_ty:105,raw:999,ty:300,type_id:4,core,threat,target:threat.at};
     let proof=Proof{at:1,center:q.target,profile:profile(kind),own,rows:vec![row(threat,Class::Building)],
         visible_complete:true,apron:true,all_visible:true,unseen:vec![],storm_clear:true};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles:actors.iter().map(|(id,_)|id.native).collect(),own_types:actors,own_pages:1,auxiliary:AuxiliaryLines::default(),
         native_land:None,defense:Default::default(),aux_production:Default::default(),autonomous:true,power:Some(100),now:1,
         auth,assets,offers:vec![],cash:20_000,line:Line::Empty,site:None,front:None,
@@ -166,6 +166,54 @@ fn shield()->HostSnapshot{
     let mut revived=enabled();revived.restore_production(r.suspend_production());
     assert_eq!(revived.committed(),1200);
     tick(&mut f,500);revived.advance(&f,&mut s);assert_eq!(revived.committed(),1200);assert_eq!(s.0.len(),1);
+    assert!(!revived.active_pending(CommandScope::StrategicAbility));
+    assert_eq!(revived.ability_outcomes().last().unwrap().effect,Effect::Unverified);
+}
+struct AbilityTicketSink{ticket:NativeTicket,orders:Vec<Order>}
+impl CommandSink<Order> for AbilityTicketSink{
+    fn submit(&mut self,_:ActorId,o:&Order)->bool{self.orders.push(*o);true}
+    fn submit_with_ticket(&mut self,_:ActorId,o:&Order)->(bool,Option<NativeTicket>){self.orders.push(*o);(true,Some(self.ticket))}
+}
+#[test]fn ability_timeout_releases_scope_reports_unverified_and_rejects_stale_ticket(){
+    let mut f=fixture(Kind::Missile);
+    let mut r=enabled();
+    let old_ticket=NativeTicket{owner:77,key:1_u64<<32};
+    let new_ticket=NativeTicket{owner:77,key:2_u64<<32};
+    let mut s=AbilityTicketSink{ticket:old_ticket,orders:vec![]};
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.orders.len(),1);
+    let q=frame(&f).quote.unwrap();
+    assert!(r.active_pending(CommandScope::StrategicAbility));
+    // sent=1, timeout at sent+450: scope released, explicit Unverified report.
+    tick(&mut f,451);
+    let _=r.advance(&f,&mut s);
+    assert_eq!(s.orders.len(),1);
+    assert!(!r.active_pending(CommandScope::StrategicAbility));
+    assert!(r.ability_interest().is_none());
+    let out=r.ability_outcomes().last().copied().unwrap();
+    assert_eq!(out.kind,Kind::Missile);
+    assert_eq!(out.effect,Effect::Unverified);
+    assert_eq!((out.sent,out.launched,out.at),(1,0,451));
+    assert_eq!(out.center,q.target);
+    assert!(!r.ability_event(452,q.type_id,q.target.cell.0));
+    // 300-frame retry cooldown, then a fresh legal offer can submit again.
+    tick(&mut f,750);
+    let _=r.advance(&f,&mut s);
+    assert_eq!(s.orders.len(),1,"cooldown blocks retry before now+300");
+    tick(&mut f,751);
+    s.ticket=new_ticket;
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.orders.len(),2);
+    assert!(r.active_pending(CommandScope::StrategicAbility));
+    assert!(r.ability_interest().is_some());
+    // Old ticket receipt and old launch timestamp cannot affect the new attempt.
+    let old_receipt=NativeDispatchReceipt{ticket:old_ticket,tick:752,
+        state:NativeDispatchState::ReceiverResults,requested:1,applied:1,refused:0,product_entity:None};
+    assert!(!r.dispatch_receipt(old_receipt));
+    assert!(r.active_pending(CommandScope::StrategicAbility));
+    assert!(r.ability_interest().is_some());
+    assert!(!r.ability_event(452,q.type_id,q.target.cell.0));
+    assert_eq!(r.ability_outcomes().iter().filter(|o|o.effect==Effect::Unverified).count(),1);
 }
 #[test]fn charge_alone_does_not_release_paid_debt_event_plus_later_charge_does(){
     let mut f=fixture(Kind::Missile);proof(&mut f).profile.debit=1200;

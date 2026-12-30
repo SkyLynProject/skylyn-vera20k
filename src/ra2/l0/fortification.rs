@@ -7,6 +7,7 @@
 //! issuing entry orders.
 
 pub type Cell = (u16, u16);
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FortificationContext {
@@ -113,6 +114,24 @@ pub fn construction_choice(
     None
 }
 
+/// Final native `fortifications::filter`: strip competing orders from own
+/// installed tank-bunker units. Only the director's scheduled `DeployMcv`
+/// release (scheduled_release) may remain; non-installed actors and all
+/// high-risk safety actions (e.g. EvadeGround) for other actors are untouched.
+/// Returns the number of removed orders; never deletes the fortification site
+/// itself or transfers ownership/authority.
+pub fn filter_installed_orders<T>(
+    installed: &BTreeSet<u64>, scheduled_release: &BTreeSet<u64>,
+    orders: &mut Vec<(u64, T)>,
+) -> usize {
+    if installed.is_empty() { return 0; }
+    let before = orders.len();
+    orders.retain(|(actor, _)| {
+        !installed.contains(actor) || scheduled_release.contains(actor)
+    });
+    before - orders.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +190,25 @@ mod tests {
             FortificationSite { asset: 3, type_id: 1, cost: 500, eligible: true, useful_contacts: 0, nearest_personnel_distance: 1, site: Some((30, 31)) },
         ];
         assert_eq!(construction_choice(context(), &assets, &sites), Some(FortificationChoice { asset: 8, type_id: 2, site: (80, 81) }));
+    }
+    #[test]
+    fn final_filter_strips_competing_installed_orders_but_keeps_release_and_urgent_others(){
+        let installed=BTreeSet::from([7u64,8u64]);
+        let scheduled=BTreeSet::from([7u64]);
+        let mut orders=vec![(7u64,0u8),(8u64,1u8),(9u64,2u8),(9u64,3u8),(10u64,4u8)];
+        // actor 7 scheduled release kept; actor 8 installed unscheduled removed;
+        // all non-installed orders (including another actor's high-risk action)
+        // remain untouched; no fortification site/identity is deleted.
+        let removed=filter_installed_orders(&installed,&scheduled,&mut orders);
+        assert_eq!(removed,1);
+        assert_eq!(orders,vec![(7u64,0u8),(9u64,2u8),(9u64,3u8),(10u64,4u8)]);
+        // Empty installed set is a no-op (native filter returns immediately).
+        let mut keep=vec![(7u64,0u8),(8u64,1u8)];
+        assert_eq!(filter_installed_orders(&BTreeSet::new(),&BTreeSet::new(),&mut keep),0);
+        assert_eq!(keep.len(),2);
+        // All installed orders unscheduled removed; authority/ownership not mutated.
+        let mut all=vec![(8u64,1u8),(8u64,2u8)];
+        assert_eq!(filter_installed_orders(&installed,&BTreeSet::new(),&mut all),2);
+        assert!(all.is_empty());
     }
 }

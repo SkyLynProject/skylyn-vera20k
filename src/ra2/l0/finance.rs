@@ -98,3 +98,68 @@ pub fn desired_power_reserve(drain:i32)->i32 {120.max(drain.max(0)/4)}
 pub fn projected_power_shortfall(output:i32,drain:i32)->bool {
     output.saturating_sub(drain)<desired_power_reserve(drain)
 }
+
+/// One native production line's unpaid commitment facts, projected from
+/// `FactoryRegistry::view(house, category)`: `object_present` is
+/// `line.object.is_some()`, `balance` is the unpaid holder balance, and each
+/// queue entry is `Some(cost.max(0))` for a known type or `None` for an
+/// unknown type (conservatively `i32::MAX`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionLineCommit {
+    pub object_present: bool,
+    pub balance: i32,
+    pub queued: Vec<Option<i32>>,
+}
+
+/// Native `observation.rs::production_commitment`: own native unpaid
+/// production balance plus actual queued type prices, saturating at i32::MAX.
+/// A cleared held-object pointer may leave stale native balance bytes; those
+/// bytes are NOT committed when `object_present` is false (the native stepper
+/// does not charge a holder without an object). A finished paid product has
+/// balance 0 and owes nothing, while its queued copy still reserves price.
+/// Unknown queued type conservatively consumes i32::MAX.
+pub fn production_commitment(lines: &[ProductionLineCommit]) -> i32 {
+    let mut total = 0i32;
+    for line in lines {
+        if line.object_present {
+            total = total.saturating_add(line.balance.max(0));
+        }
+        for entry in &line.queued {
+            let cost = entry.map_or(i32::MAX, |cost| cost.max(0));
+            total = total.saturating_add(cost);
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod production_commitment_tests {
+    use super::*;
+    fn line(object_present: bool, balance: i32, queued: Vec<Option<i32>>) -> ProductionLineCommit {
+        ProductionLineCommit { object_present, balance, queued }
+    }
+    #[test]
+    fn cleared_product_does_not_reserve_stale_balance() {
+        // Pending object with no constructed entity still owns its balance.
+        let pending = [line(true, 321, vec![Some(1200)])];
+        assert_eq!(production_commitment(&pending), 1521);
+        // Cleared held-object pointer leaves 321 stale bytes but queues 1200.
+        let cleared = [line(false, 321, vec![Some(1200)])];
+        assert_eq!(production_commitment(&cleared), 1200);
+        // Paid completed product owes zero; its queued copy still costs 1200.
+        let paid = [line(true, 0, vec![Some(1200)])];
+        assert_eq!(production_commitment(&paid), 1200);
+        assert_eq!(production_commitment(&[]), 0);
+    }
+    #[test]
+    fn unknown_queued_type_keeps_conservative_commitment() {
+        assert_eq!(production_commitment(&[line(false, 0, vec![None])]), i32::MAX);
+        assert_eq!(production_commitment(&[line(true, 321, vec![Some(1200), None])]), i32::MAX);
+        // Multiple known lines and negative balances/costs are bounded.
+        let all = [line(true, -50, vec![Some(800)]), line(false, 999, vec![Some(-3), Some(500)])];
+        assert_eq!(production_commitment(&all), 1300);
+        // Saturating arithmetic never wraps.
+        let nearly = [line(true, i32::MAX - 10, vec![Some(100)])];
+        assert_eq!(production_commitment(&nearly), i32::MAX);
+    }
+}

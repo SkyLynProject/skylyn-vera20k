@@ -17,4 +17,3 @@ dependencies = [
 [[package]]
 name = "vera20k-sdk"
 version = "0.1.0"
-source = "git+https://github.com/YuriPlanet/wasm-sdk.git?rev=83628381d659f7b490ebba450504f7770864b642#83628381d659f7b490ebba450504f7770864b642"

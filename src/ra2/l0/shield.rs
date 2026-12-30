@@ -16,7 +16,7 @@ pub fn combat_ticks(hp:i32,output:u64)->Option<u64>{
 
 /// Recompute the shared finish time after any member cannot afford the
 /// approach, combat and exit. Removed participants cannot donate output.
-pub fn sustainable_shield_group(hp:i32,mut budget:BTreeMap<ActorId,(u64,u64,u64)>)->BTreeSet<ActorId>{
+pub fn sustainable_shield_group<K:Copy+Ord>(hp:i32,mut budget:BTreeMap<K,(u64,u64,u64)>)->BTreeSet<K>{
     loop{
         let output=budget.values().map(|(fire,_,_)|*fire).fold(0u64,u64::saturating_add);
         let Some(finish)=combat_ticks(hp,output)else{return BTreeSet::new();};

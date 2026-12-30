@@ -5,6 +5,8 @@ use super::{Asset,HostSnapshot,Order,Report,Role,Runtime,front::rotation::Post,
     mobility::{self as m,TargetDomain},theater::{self as t,Core,Fighter}};
 use crate::{core::*,ra2::{CellKey,l0::{plan_policy::BuildPlanItem as Item,campaign_policy::Phase}}};
 use std::collections::{BTreeMap,BTreeSet};
+use super::w15::passes;
+use super::w15_runtime::{DomainCollectOptions,DomainCollectResult,DomainCommitOutcome,DomainIntent};
 
 const SAMPLE_GAP:Tick=300;
 const RETRY:Tick=120;
@@ -178,6 +180,23 @@ pub enum RegroupResult{Arrived,AuthorityOrIdentityLost,Threatened,TimedOutUnknow
 pub struct RegroupOutcome{pub sent:Tick,pub at:Tick,pub actor:ActorId,pub ty:i64,pub post:Post,pub result:RegroupResult}
 #[derive(Clone,Copy)]
 struct Leg{q:Regroup,task:TaskId,sent:Tick}
+/// W15 REGROUP domain intent: writes active Leg or failure outcome/retry
+/// exactly once after unified commit; collect leaves owner state untouched.
+struct RegroupIntent { q:Regroup }
+impl DomainIntent for RegroupIntent {
+    fn on_domain_outcome(&mut self, rt:&mut Runtime, f:&HostSnapshot, outcome:&DomainCommitOutcome) {
+        match outcome {
+            DomainCommitOutcome::Submitted { task, .. } => {
+                rt.long_game.active = Some(Leg{q:self.q, task:*task, sent:f.now});
+            }
+            DomainCommitOutcome::Dropped { .. } => {}
+            _ => {
+                rt.long_game.outcome(self.q, f.now, f.now, RegroupResult::NotSubmitted);
+                rt.long_game.retry.insert(self.q.actor.id, f.now.saturating_add(90));
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct State{
     ore:OreLedger,pub(super) coverage:Coverage,posture:Option<(Tick,Posture)>,
@@ -186,10 +205,13 @@ pub(super) struct State{
 impl State{
     fn outcome(&mut self,q:Regroup,sent:Tick,at:Tick,result:RegroupResult){
         self.outcomes.push(RegroupOutcome{sent,at,actor:q.actor.id,ty:q.actor.ty,post:q.post,result});
+        if result==RegroupResult::NotSubmitted {self.retry.insert(q.actor.id,at.saturating_add(90));}
+        else if matches!(result,RegroupResult::Threatened|RegroupResult::TimedOutUnknown|RegroupResult::AuthorityOrIdentityLost) {self.retry.remove(&q.actor.id);}
         if self.outcomes.len()>16{self.outcomes.remove(0);}
     }
 }
 impl Runtime{
+    pub(super) fn auxiliary_regroup_actor(&self)->Option<ActorId>{self.long_game.active.map(|l|l.q.actor.id)}
     pub fn long_game_regroup_outcomes(&self)->&[RegroupOutcome]{&self.long_game.outcomes}
     pub fn long_game_ore_probe(&self,assets:&[Asset],now:Tick)->Option<OreProbe>{
         // Read-only host scheduling sees the *current* ready bay set.
@@ -250,7 +272,7 @@ impl Runtime{
         else if t.contacts.is_empty(){Posture::Search}else{Posture::Hold};
         self.long_game.posture=Some((f.now,mode));
     }
-    pub(super) fn long_game_step(&mut self,f:&HostSnapshot,allow:bool,sink:&mut impl CommandSink<Order>)->(Report,bool){
+    pub(super) fn long_game_step(&mut self,f:&HostSnapshot,allow:bool,_sink:&mut impl CommandSink<Order>)->(Report,bool){
         let now=f.now;
         if f.stamp.tick!=now||f.own_pages==0||!f.autonomous{return(Report::Waiting,false);}
         let t=f.aux_production.theater.as_ref().filter(|t|t.at==now);
@@ -297,15 +319,14 @@ impl Runtime{
             ||self.ability_hazards(now).iter().any(|h|h.conflicts(q.actor.at,q.post))
             ||self.long_game_posture(now)==Posture::Rally&&(q.actor.hp<800||reserves(t,q.home,&f.auth)>=2){return(report,false);}
         let order=Order::Regroup{q};
-        let Ok(task)=self.l2.assign(TaskSpec{actor:id,domain:Domain::Forces,goal:order,
+        let spec=TaskSpec{actor:id,domain:Domain::Forces,goal:order,
             claims:vec![Resource::Shared(format!("combat.post:{}",q.post.cell.0))],
-            deadline:now.saturating_add(240),no_progress_limit:180},&f.auth,now)else{return(report,false);};
-        let p=Proposal{task,revision:1,actor:id,domain:Domain::Forces,action:order};
-        if self.gateway.submit(&self.l2,&f.auth,now,p,sink)==Submit::Submitted{
-            self.long_game.active=Some(Leg{q,task,sent:now});(Report::Submitted,true)
-        }else{
-            self.l2.cancel(task);self.long_game.outcome(q,now,now,RegroupResult::NotSubmitted);
-            self.long_game.retry.insert(id,now.saturating_add(90));(report,true)
-        }
+            deadline:now.saturating_add(240),no_progress_limit:180};
+        // W15 REGROUP: collect-only single TaskSpec; attempted is exactly
+        // Collected. Active Leg/outcome/retry are written by RegroupIntent
+        // after unified commit; no L2 assign/sink/state mutation here.
+        let result=self.w15_collect_new_task(f,passes::REGROUP,spec,&BTreeSet::new(),
+            DomainCollectOptions::default(),Box::new(RegroupIntent{q}));
+        (report,matches!(result,DomainCollectResult::Collected(_)))
     }
 }

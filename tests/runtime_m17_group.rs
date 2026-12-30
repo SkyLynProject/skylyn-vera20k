@@ -8,9 +8,9 @@ fn who(n:i64)->Identity{Identity{id:id(n),ty:100+n}}
 fn anchor()->Pad{Pad{id:id(8),ty:8,at:p(22,10)}}
 fn actor(n:i64,k:Kind,at:Post)->Actor{Actor{who:who(n),at,kind:k,intent:Intent::Idle,target:0,destination:0,hp:100}}
 fn manifest(raws:&[i64])->Manifest{Manifest::new(raws.iter().map(|&n|(n,who(n).ty)).collect()).unwrap()}
-fn neutral()->Site{Site{mode:Mode::Garrison,raw:90,ty:190,owner:2,at:p(9,10),own:None,hp:100,cargo:None,space:-1}}
+fn neutral()->Site{Site{mode:Mode::Garrison,raw:90,ty:190,owner:2,at:p(9,10),own:None,hp:100,cargo:None,space:-1,capacity:8}}
 fn owned(mode:Mode,raws:&[i64],hp:u16,at:Post)->Site{
-    Site{mode,raw:90,ty:190,owner:1,at,own:Some(id(90)),hp,cargo:Some(manifest(raws)),space:5-raws.len() as i64}
+    Site{mode,raw:90,ty:190,owner:1,at,own:Some(id(90)),hp,cargo:Some(manifest(raws)),space:5-raws.len() as i64,capacity:5}
 }
 fn setup(actors:Vec<Actor>,site:Site)->HostSnapshot{
     let assets:Vec<_>=[Role::Yard,Role::Building(Item::Power),Role::Building(Item::Barracks),
@@ -22,12 +22,12 @@ fn setup(actors:Vec<Actor>,site:Site)->HostSnapshot{
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(people.iter().map(|a|(a.id,a.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(people.iter().map(|a|(a.id,Domain::Forces))).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth,assets,offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:None};
     f.aux_production.specialists=Some(Frame{at:1,complete:true,actors,carriers:vec![],targets:vec![],choices:vec![],
-        groups:group::Frame{sites:vec![site],..Default::default()}});f
+        sea_landings:vec![],groups:group::Frame{sites:vec![site],..Default::default()}});f
 }
 fn sf(f:&mut HostSnapshot)->&mut Frame{f.aux_production.specialists.as_mut().unwrap()}
 fn tick(f:&mut HostSnapshot,d:u64){f.now+=d;f.stamp.tick=f.now;let now=f.now;sf(f).at=now;}
@@ -113,7 +113,7 @@ fn diversion_needs_complete_observation_original_loss_and_exact_manifest(){
 fn carrier()->m::Unit{
     let mut n=native();n.passengers=2;
     m::Unit{id:id(90),ty:190,at:p(9,10),kind:m::Kind::Ferry,native:n,pad:None,
-        cargo_complete:true,cargo:manifest(&[20,21]).rows(),choices:vec![]}
+        cargo_complete:true,cargo:manifest(&[20,21]).rows(),choices:vec![],risk_excluded:false}
 }
 #[test]
 fn lost_anchor_cannot_fall_back_to_generic_ferry_choice(){
@@ -127,7 +127,7 @@ fn escort_moves_only_hull_for_current_exact_traveling_convoy(){
     let (mut f,mut r,mut s)=sailing();tick(&mut f,120);
     let v=carrier();let c=m::Convoy{id:v.id,ty:v.ty,at:v.at,anchor:anchor()};
     let a=m::Unit{id:id(30),ty:130,at:p(1,10),kind:m::Kind::Sea,native:native(),pad:None,
-        cargo_complete:false,cargo:vec![],choices:vec![m::Choice{action:m::Action::Escort{convoy:c,post:p(5,10)},utility:600}]};
+        cargo_complete:false,cargo:vec![],choices:vec![m::Choice{action:m::Action::Escort{convoy:c,post:p(5,10)},utility:600}],risk_excluded:false};
     f.own_handles.push(30);f.own_types.push((a.id,a.ty));f.auth.allowed.insert((a.id,Domain::Forces));
     f.aux_production.operations=Some(m::Frame{observed_at:f.now,complete:true,contacts:vec![],units:vec![v,a]});
     r.advance(&f,&mut s);assert_eq!(s.0.len(),3);

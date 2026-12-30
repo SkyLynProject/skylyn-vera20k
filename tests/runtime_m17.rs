@@ -13,7 +13,7 @@ fn native()->Native{Native{intent:Intent::Idle,target:0,destination:0,landed:tru
     ready:true,hp:100,passengers:0,zone:3}}
 fn unit(n:i64,kind:Kind,from:Post,action:Action)->Unit{
     let mut u=Unit{id:id(n),ty:70,at:from,kind,native:native(),pad:None,
-        cargo_complete:false,cargo:vec![],choices:vec![Choice{action,utility:100}]};
+        cargo_complete:false,cargo:vec![],choices:vec![Choice{action,utility:100}],risk_excluded:false};
     if kind==Kind::Sortie{u.native.capacity=2;u.native.ammo=2;u.pad=Some(pad());}
     if kind==Kind::Ferry{u.native.passengers=2;u.cargo_complete=true;u.cargo=vec![(81,81),(82,82)];}
     u
@@ -27,7 +27,7 @@ fn frame(units:Vec<Unit>,contacts:Vec<Contact>)->HostSnapshot{
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(units.iter().map(|u|(u.id,u.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(units.iter().map(|u|(u.id,Domain::Forces))).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth,assets,offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:None};
@@ -59,7 +59,7 @@ fn orphan_frame()->HostSnapshot{
     frame(vec![a],vec![])
 }
 fn fighter(n:i64,domain:TargetDomain,at:Post,attacking:bool)->Fighter{
-    Fighter{id:id(n),ty:70,at,domain,hp:1000,cost:1000,idle:!attacking,attacking}
+    Fighter{id:id(n),ty:70,at,domain,hp:1000,cost:1000,strength:1000,idle:!attacking,attacking}
 }
 fn shore()->(t::Frame,Directive){
     let mut target=c(95,40,10);target.domain=TargetDomain::Land;target.building=true;

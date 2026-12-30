@@ -10,7 +10,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 skylyn = { path = "../.." }
-vera20k-sdk = { git = "https://github.com/YuriPlanet/wasm-sdk.git", rev = "83628381d659f7b490ebba450504f7770864b642", default-features = false }
+# Development: build against the exact sibling SDK being completed with the host.
+# Replace with a reviewed/published revision only after the ABI is accepted.
+vera20k-sdk = { path = "../../../wasm-sdk/rust/vera20k-sdk", default-features = false, features = ["standard-player"] }
 
 [profile.release]
 opt-level = "z"

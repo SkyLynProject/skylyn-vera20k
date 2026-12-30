@@ -43,6 +43,7 @@ fn census(cash: i64) -> HostSnapshot {
         allowed: assets.iter().map(|a| (a.id, Domain::Production)).collect(),
     };
     HostSnapshot {
+        native_production: None,
         stamp: snapshot::SnapshotStamp {
             tick: 1,
             revision: 1,
@@ -562,6 +563,7 @@ fn exact_busy_releases_yard_not_debt_and_both_strips_run() {
     advance_tick(&mut f,15);
     let new=add_asset(&mut f,90,Role::Building(Item::Defense));
     f.assets.iter_mut().find(|a|a.id==new).unwrap().cell=CellKey(40);
+    r.object_deployed(f.now, new.native, None, true);
     assert_eq!(r.advance(&f,&mut o),skylyn::ra2::runtime::Report::Observed);
 }
 #[test]
@@ -767,7 +769,8 @@ fn sea_census(cash:i64)->HostSnapshot{
         targets:vec![sea::Target{ty:200,district:(1,1),hp:600,count:1,underwater:false,sensed:None,recent:true}],
         hulls:vec![],
         candidates:vec![sea::Candidate{ty:92,cost:1200,owned:0,producer:yard.native,
-             answers:vec![sea::Capacity{connected:true,output90_milli:50_000,detector:false}]}]
+             answers:vec![sea::Capacity{connected:true,output90_milli:50_000,detector:false}]}],
+        ..Default::default()
     });
     f
 }
@@ -1092,13 +1095,33 @@ fn terminal_stop_and_repeated_suspension_keep_unconfirmed_quote() {
     assert!(matches!(r.advance(&f, &mut o), skylyn::ra2::runtime::Report::Stopped(_)));
     let mut revived = Runtime::new(f.now, 1, 2);
     revived.restore_production(r.suspend_production());
+    // Grant epoch changed (1 -> 2): old quote/pending are detached history,
+    // never current budget, pending arbitration or l2 state.
+    assert_eq!(revived.detached_len(), 1);
+    assert_eq!(revived.detached_reserved(), 1500);
+    assert_eq!(revived.committed(), 0);
+    assert!(!revived.active_pending(CommandScope::Building));
+    assert!(revived.detached_pending(CommandScope::Building));
+    assert!(revived.detached_history_len() >= 1);
     let mut twice = Runtime::new(f.now, 1, 2);
     twice.restore_production(revived.suspend_production());
-    assert_eq!(twice.committed(), 1500);
-    advance_tick(&mut f, 900);
-    twice.advance(&f, &mut o); // Empty and elapsed time do not prove cancellation
-    assert_eq!(twice.committed(), 1500);
+    // Repeated same-session/grant suspension (2 -> 2) keeps carrying the
+    // detached archive forward without activating old budget/pending.
+    assert_eq!(twice.detached_len(), 1);
+    assert_eq!(twice.detached_reserved(), 1500);
+    assert_eq!(twice.committed(), 0);
+    assert!(!twice.active_pending(CommandScope::Building));
+    assert!(twice.detached_pending(CommandScope::Building));
     assert_eq!(o.0, [Order::Queue(80)]);
+    advance_tick(&mut f, 900);
+    twice.advance(&f, &mut o);
+    // Old detached quote survives as unconfirmed archive, while the fresh
+    // current Runtime is not blocked and may submit a new authorized order.
+    assert_eq!(twice.detached_len(), 1);
+    assert_eq!(twice.detached_reserved(), 1500);
+    assert!(twice.detached_pending(CommandScope::Building));
+    assert!(twice.active_pending(CommandScope::Building));
+    assert_eq!(o.0, [Order::Queue(80), Order::Queue(80)]);
 }
 
 fn bay_congestion_case(interrupt: bool, current: Option<usize>, cash: i64) -> Vec<Order> {
@@ -1159,4 +1182,201 @@ fn suspended_busy_defense_is_funded_without_old_yard_lease() {
     revived.advance(&f, &mut o);
     assert_eq!(o.0, [Order::QueueDefense(90), Order::Queue(80)]);
     assert_eq!(revived.committed(), 1600);
+}
+
+#[test]
+fn round07_timed_blackout_is_not_an_extra_generator_request(){
+    use skylyn::ra2::{l0::investment::Observation,runtime::Offer};
+    let mut f=census(6000);f.district=None;f.power=Some(-100);
+    f.offers.push(Offer{item:Item::Power,product:81,cost:1000,power:200});
+    f.aux_production.investment=Some(Observation{at:f.now,blackout:Some(true),..Default::default()});
+    let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+    r.advance(&f,&mut o);
+    assert!(o.0.is_empty());
+    advance_tick(&mut f,15);
+    f.aux_production.investment=Some(Observation{at:f.now,blackout:Some(false),..Default::default()});
+    r.advance(&f,&mut o);
+    assert_eq!(o.0,[Order::Queue(81)]);
+}
+
+#[test]
+fn round07_research_generator_must_cover_the_consumer_and_be_funded(){
+    use skylyn::ra2::{l0::investment::Observation,runtime::{Offer,defense::Grid}};
+    for (cash,expected) in [(1500,vec![]),(6000,vec![Order::Queue(82)])] {
+        let mut f=census(cash);f.district=None;f.power=Some(100);
+        f.defense.grid=Some(Grid{output:500,drain:400,live_drain:400});
+        f.aux_production.investment=Some(Observation{at:f.now,blackout:Some(false),..Default::default()});
+        f.offers.extend([
+            Offer{item:Item::Radar,product:80,cost:1000,power:-250},
+            Offer{item:Item::Power,product:81,cost:500,power:100},
+            Offer{item:Item::Power,product:82,cost:1000,power:200},
+        ]);
+        let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+        r.advance(&f,&mut o);
+        assert_eq!(o.0,expected);
+    }
+}
+
+#[test]
+fn round08_emergency_maker_can_be_bought_without_a_yard_or_mining_chain(){
+    use skylyn::ra2::runtime::expansion::RecoveryMaker;
+    for (cash,expect) in [(2499,false),(2500,true)] {
+        let mut f=census(cash);
+        let gone:Vec<_>=f.assets.iter().filter(|a|matches!(a.role,
+            Role::Yard|Role::Truck|Role::Building(Item::Refinery))).map(|a|a.id).collect();
+        for id in gone {remove_asset(&mut f,id);}
+        let source=*f.assets.iter().find(|a|a.role==Role::Building(Item::Weapons)).unwrap();
+        f.aux_production.recovery_maker=Some(RecoveryMaker{at:f.now,source:source.id,
+            source_ty:source.ty,ty:97,into:98,cost:2500});
+        let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+        r.advance(&f,&mut o);
+        assert_eq!(o.0,if expect {vec![Order::Train(97,Product::Maker)]}else{vec![]});
+        assert_eq!(r.committed(),if expect {2500}else{0});
+    }
+}
+
+#[test]
+fn round08_recovery_quote_requires_no_existing_yard_or_maker_and_fresh_census(){
+    use skylyn::ra2::runtime::expansion::RecoveryMaker;
+    let mut f=census(6000);
+    let source=*f.assets.iter().find(|a|a.role==Role::Building(Item::Weapons)).unwrap();
+    let q=RecoveryMaker{at:f.now,source:source.id,source_ty:source.ty,ty:97,into:98,cost:2500};
+    assert!(!q.valid(&f));
+    let yard=f.assets.iter().find(|a|a.role==Role::Yard).unwrap().id;
+    remove_asset(&mut f,yard);
+    assert!(q.valid(&f));
+    f.assets.push(Asset{id:ActorId{session:1,native:99,incarnation:1},ty:97,
+        role:Role::Maker(98),cell:CellKey(99),ready:false,radar:false});
+    assert!(!q.valid(&f));
+    f.assets.pop();
+    f.own_pages=0;assert!(!q.valid(&f));
+    f.own_pages=1;advance_tick(&mut f,15);assert!(!q.valid(&f));
+}
+
+#[test]
+fn round08_established_income_chain_restores_refinery_before_missing_barracks(){
+    use skylyn::ra2::runtime::Offer;
+    let mut f=census(0);f.district=None;
+    let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+    r.advance(&f,&mut o);
+    let gone:Vec<_>=f.assets.iter().filter(|a|matches!(a.role,
+        Role::Building(Item::Refinery)|Role::Building(Item::Barracks))).map(|a|a.id).collect();
+    for id in gone{remove_asset(&mut f,id);}
+    advance_tick(&mut f,15);f.cash=2000;
+    f.offers.extend([
+        Offer{item:Item::Barracks,product:91,cost:500,power:-10},
+        Offer{item:Item::Refinery,product:92,cost:2000,power:-30},
+    ]);
+    r.advance(&f,&mut o);
+    assert_eq!(o.0,[Order::Queue(92)]);
+}
+
+#[test]
+fn round08_incomplete_census_cannot_spend_a_recovery_quote(){
+    use skylyn::ra2::runtime::expansion::RecoveryMaker;
+    let mut f=census(2500);
+    let yard=f.assets.iter().find(|a|a.role==Role::Yard).unwrap().id;
+    remove_asset(&mut f,yard);
+    let source=*f.assets.iter().find(|a|a.role==Role::Building(Item::Weapons)).unwrap();
+    f.aux_production.recovery_maker=Some(RecoveryMaker{at:f.now,source:source.id,
+        source_ty:source.ty,ty:97,into:98,cost:2500});
+    f.own_pages=0;
+    let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+    r.advance(&f,&mut o);
+    assert!(o.0.is_empty());assert_eq!(r.committed(),0);
+}
+
+#[test]
+fn round09_incoming_product_requires_exact_running_half_complete_holder(){
+    use skylyn::ra2::{
+        l0::investment::{Observation,LineObservation,Sample},
+        runtime::production::{Facts,FactoryFact,ProductFact},
+    };
+    let mut f=census(3000);
+    let product=ProductFact{entity:999,ty:70,generation:1,remaining:450,ready:false};
+    let mut facts=Facts([FactoryFact::Empty;6]);
+    facts.0[2]=FactoryFact::Product(product);
+    f.native_production=Some(facts);
+    f.aux_production.investment=Some(Observation{at:f.now,blackout:Some(false),spent:None,
+        ground:[None,Some(LineObservation{sample:Sample{at:f.now,active:true,
+            product:Some(70),entity:Some(999),progress:27},benefit:None})]});
+    let incoming=|f:&HostSnapshot|f.district.as_ref().unwrap().roster.as_ref().unwrap()
+        .incoming_ground(f,Product::Armor,Line::Busy(70));
+    assert!(incoming(&f));
+    f.aux_production.investment.as_mut().unwrap().ground[1].as_mut().unwrap().sample.progress=26;
+    assert!(!incoming(&f));
+    f.aux_production.investment.as_mut().unwrap().ground[1].as_mut().unwrap().sample.progress=27;
+    f.aux_production.investment.as_mut().unwrap().ground[1].as_mut().unwrap().sample.active=false;
+    assert!(!incoming(&f));
+    f.aux_production.investment.as_mut().unwrap().ground[1].as_mut().unwrap().sample.active=true;
+    f.aux_production.investment.as_mut().unwrap().ground[1].as_mut().unwrap().sample.entity=Some(1000);
+    assert!(!incoming(&f));
+    f.aux_production.investment.as_mut().unwrap().ground[1].as_mut().unwrap().sample.entity=Some(999);
+    f.own_handles.push(999);assert!(!incoming(&f));f.own_handles.pop();
+    f.native_production.as_mut().unwrap().0[2]=FactoryFact::Product(ProductFact{ready:true,remaining:0,..product});
+    assert!(!incoming(&f));
+    f.native_production=Some(facts);
+    advance_tick(&mut f,15);assert!(!incoming(&f));
+}
+
+
+#[test]
+fn round16_base_defense_selects_current_counter_before_normal_armor_floor() {
+    use skylyn::ra2::{composition::{MatchupFrame,MatchupKind,MatchupRow},
+        l0::strategy_policy::GroundPurpose,runtime::front::{Contact,Front}};
+    // The roster is below its ordinary armor floor. The only useful
+    // current direct-fire answer is a different, still affordable vehicle.
+    for (raid,near,fresh,covered,wanted) in [
+        (true,2,true,Some(0),72),
+        (false,2,true,Some(0),70),
+        (true,0,true,Some(0),70),
+        (true,2,false,Some(0),70),
+        (true,2,true,None,70),
+        (true,2,true,Some(8),70),
+    ] {
+        let mut f=census(0);
+        let mut r=Runtime::new(1,1,1);
+        let mut o=Orders::default();
+        for _ in 0..10 {
+            r.advance(&f,&mut o);
+            advance_tick(&mut f,30);
+        }
+        assert!(o.0.is_empty());
+        f.cash=6000;
+        let contact=Contact{target:99,ty:199,hp:200,cell:CellKey(512*3+4),
+            xy:(3,3),building:false};
+        f.front=Some(Front{points:vec![],units:vec![],bases:vec![(1,1)],
+            contacts:if raid{vec![contact]}else{vec![]},complete:true,scout_seen:vec![]});
+        let at=if fresh{f.now}else{f.now-1};
+        let roster=f.district.as_mut().unwrap().roster.as_mut().unwrap();
+        roster.choices.push(Candidate{kind:Product::Armor,ty:72,cost:1000,range:1200});
+        roster.matchup=Some(MatchupFrame{observed_at:at,rows:vec![MatchupRow{
+            kind:MatchupKind::Air,ty:199,near,far:if near==0{2}else{0},covered,
+            quality:[(70,0),(71,0),(72,500)].into_iter().collect()}]});
+        r.advance(&f,&mut o);
+        assert_eq!(r.ground_directive().purpose,if raid{GroundPurpose::DefendBase}
+            else{GroundPurpose::BuildForce});
+        assert_eq!(o.0,[Order::Train(wanted,Product::Armor)]);
+        assert_eq!(r.committed(),if wanted==72{1000}else{900});
+    }
+}
+
+#[test]
+fn round16_policy_change_does_not_cancel_an_existing_purchase() {
+    use skylyn::ra2::runtime::front::{Contact,Front};
+    let mut f=census(6000);
+    let mut r=Runtime::new(1,1,1);
+    let mut o=Orders::default();
+    r.advance(&f,&mut o);
+    assert_eq!(o.0,[Order::Train(70,Product::Armor)]);
+    advance_tick(&mut f,15);
+    f.district.as_mut().unwrap().vehicle=Line::Busy(70);
+    f.district.as_mut().unwrap().roster.as_mut().unwrap().infantry=Line::Contested;
+    f.front=Some(Front{points:vec![],units:vec![],bases:vec![(1,1)],
+        contacts:vec![Contact{target:99,ty:199,hp:200,cell:CellKey(512*3+4),
+            xy:(3,3),building:false}],complete:true,scout_seen:vec![]});
+    r.advance(&f,&mut o);
+    assert_eq!(r.ground_directive().purpose,skylyn::ra2::l0::strategy_policy::GroundPurpose::DefendBase);
+    assert_eq!(o.0,[Order::Train(70,Product::Armor)]);
+    assert_eq!(r.committed(),900);
 }

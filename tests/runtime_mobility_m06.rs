@@ -13,7 +13,7 @@ fn native()->Native{Native{intent:Intent::Idle,target:0,destination:0,landed:tru
     ready:true,hp:100,passengers:0,zone:3}}
 fn unit(n:i64,kind:Kind,from:Post,action:Action)->Unit{
     let mut u=Unit{id:id(n),ty:70,at:from,kind,native:native(),pad:None,
-        cargo_complete:false,cargo:vec![],choices:vec![Choice{action,utility:100}]};
+        cargo_complete:false,cargo:vec![],choices:vec![Choice{action,utility:100}],risk_excluded:false};
     if kind==Kind::Sortie{u.native.capacity=2;u.native.ammo=2;u.pad=Some(pad());}
     if kind==Kind::Ferry{u.native.passengers=2;u.cargo_complete=true;u.cargo=vec![(81,81),(82,82)];}
     u
@@ -27,7 +27,7 @@ fn frame(units:Vec<Unit>,contacts:Vec<Contact>)->HostSnapshot{
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(units.iter().map(|u|(u.id,u.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(units.iter().map(|u|(u.id,Domain::Forces))).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth,assets,offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:None};
@@ -157,7 +157,7 @@ fn only_one_tactical_writer_attempt_with_ground_response(){
         hp:1000,interruptible:true,posts:vec![],native:Some(NativeIntent{mission:Mission::Idle,target:0,
         destination:0,weapon_ready:Some(true),target_in_range:None,can_fire:None}),
         tactical:Some(Slice{observed_at:1,origin:p(8,10).cell,single_weapon:true,hazards_complete:true,
-        pairs:vec![Pair{victim,hp:200,answer:Some(Ring{minimum:0,maximum:6*256,volley:40_000,rate90:40_000}),
+        pairs:vec![Pair{engaged_by_target:false,victim,hp:200,answer:Some(Ring{minimum:0,maximum:6*256,volley:40_000,rate90:40_000}),
         incoming:Incoming::None,shooting_me:false}],extra_threats:vec![],posts:vec![]})};
     f.own_handles.push(21);f.own_types.push((id(21),71));f.auth.allowed.insert((id(21),Domain::Forces));
     f.front=Some(front::Front{points:vec![],units:vec![a],bases:vec![(1,10)],contacts:vec![goal],complete:true,scout_seen:vec![]});

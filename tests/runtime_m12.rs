@@ -76,6 +76,7 @@ fn yard(session:u64,raw:i64,at:i64,ready:bool)->Asset{
 }
 fn frame(now:u64,session:u64,a:Vec<Asset>)->HostSnapshot{
     let mut f=HostSnapshot{
+        native_production: None,
         stamp:snapshot::SnapshotStamp{tick:now,revision:now,host_generation:Fact::Unknown},
         own_handles:a.iter().map(|a|a.id.native).collect(),own_types:a.iter().map(|a|(a.id,a.ty)).collect(),
         auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
@@ -111,6 +112,14 @@ fn deployment_observes_fallback_across_rearm_and_rejects_wrong_site(){
     assert_ne!(r.advance(&frame(2,1,vec![maker(1,9,125,false)]),&mut s),Report::Observed);
     let pending=r.suspend_production();
     let mut r=Runtime::new(3,2,2);r.restore_production(pending);
+    // Cross-session/grant restore: the old deployment is detached and cannot
+    // enter current pending/budget/l2 state or be settled by new frames.
+    assert_eq!(r.detached_len(),1);
+    assert_eq!(r.committed(),0);
+    assert!(!r.active_pending(CommandScope::Deployment(9)));
+    assert!(r.detached_pending(CommandScope::Deployment(9)));
+    assert_eq!(r.detached_attempt_state(id(1,9)),Some(AttemptState::Sent));
+    assert!(r.detached_history_len()>=1);
     // No new actor authority from the suspended order, no second deployment.
     assert_ne!(r.advance(&frame(3,2,vec![yard(2,15,900,true)]),&mut s),Report::Observed);
     let mut partial=frame(4,2,vec![yard(2,16,124,true)]);partial.own_pages=0;
@@ -119,8 +128,14 @@ fn deployment_observes_fallback_across_rearm_and_rejects_wrong_site(){
     assert_ne!(r.advance(&raw_still_present,&mut s),Report::Observed);
     assert_ne!(r.advance(&frame(6,2,vec![yard(2,16,124,false)]),&mut s),Report::Observed);
     assert_ne!(r.advance(&frame(7,2,vec![yard(2,16,124,true),yard(2,17,125,true)]),&mut s),Report::Observed);
-    assert_eq!(r.advance(&frame(8,2,vec![yard(2,16,124,true)]),&mut s),Report::Observed);
+    r.object_deployed(8, 9, Some(16), true);
+    assert_ne!(r.advance(&frame(8,2,vec![yard(2,16,124,true)]),&mut s),Report::Observed);
     assert_eq!(s.0.len(),1);
+    assert_eq!(r.detached_len(),1);
+    assert_eq!(r.committed(),0);
+    assert!(!r.active_pending(CommandScope::Deployment(9)));
+    assert!(r.detached_pending(CommandScope::Deployment(9)));
+    assert_eq!(r.detached_attempt_state(id(1,9)),Some(AttemptState::Sent));
 }
 #[test]
 fn unresolved_actor_scope_blocks_new_incarnation_until_exact_effect(){
@@ -139,8 +154,13 @@ fn unresolved_actor_scope_blocks_new_incarnation_until_exact_effect(){
     let new=l2.assign(TaskSpec{actor:fresh,domain:Domain::Forces,goal:71,claims:vec![],deadline:100,no_progress_limit:100},&auth,2).unwrap();
     let p=Proposal{task:new,revision:1,actor:fresh,domain:Domain::Forces,action:71};
     assert_eq!(g.submit(&l2,&auth,2,p.clone(),&mut s),Submit::Deferred);
-    assert!(!g.effect(scope,task,&71,3));assert!(!g.effect(scope,task,&70,1));
-    assert!(g.effect(scope,task,&70,3));
+    // Ticketless mock protocol: strict legacy effect/effect_checked reject;
+    // explicit independent observation witness after submit settles exactly.
+    assert!(!g.effect(scope,task,&70,3));
+    assert!(!g.effect_checked(scope,task,1,old,&70,3));
+    assert!(!g.effect_checked_observed(scope,task,1,old,&71,3,3));
+    assert!(!g.effect_checked_observed(scope,task,1,old,&70,1,1));
+    assert!(g.effect_checked_observed(scope,task,1,old,&70,3,3));
     assert_eq!(g.submit(&l2,&auth,4,p,&mut s),Submit::Submitted);
     assert_eq!(s.0,2);
 }

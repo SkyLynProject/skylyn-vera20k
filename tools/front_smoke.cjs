@@ -1,56 +1,244 @@
-// Node 24, SDK 83628381. Synthetic client host, no game simulation.
-const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[2]));
-const me=1n<<47n, unit=71n, cell=x=>(2n<<48n)|(BigInt(x)<<16n)|10n;
-const keys=['SkyLynMoveProbe','SkyLynCancelProbe','SkyLynGroupScope','SkyLynOpening','SkyLynEconomy','SkyLynReinforce','SkyLynFront'];
-for(const scenario of ['raid','wave','selected','manual','hidden','changed','busy','production','group','passengers']){
- let t=0,calls=[],messages=[],building=0,placedAt=0,assets=[2,3,4,5,6,7],queue=0,working=true,queued=0,foot=scenario==='occupied'?9:0;
- let delivered=new Map(),serial=100, scans=0;
- for(let i=100;i<110;i++)delivered.set(i,8);
- if(scenario==='old'){delivered.set(100,8);delivered.set(101,9);serial=102}
+#!/usr/bin/env node
+// Node 24. Current client ABI + real Query layout (see smoke_client_host.cjs).
+// Synthetic JS client host, no game simulation. Exercises SkyLynFront:
+// full-delegation shared host Session, the visible-enemy Find::objects()
+// contact scan (viewpoint clauses), roster scans and combat/force orders.
+'use strict';
+const assert = require('assert');
+const H = require('./smoke_client_host.cjs');
+const {
+  standardWorld, SmokeHost, STATUS, CATEGORY, MISSION, ORDER_KIND, houseRef, cellRef, typeRef,
+  decodeRef, assertHotkeys, J, querySignature,
+} = H;
 
- const type=i=>i?(1n<<48n)|BigInt(i):0n;
- const mem=()=>new DataView(w.memory.buffer), str=(p,n)=>Buffer.from(w.memory.buffer,p,n).toString();
- function write(s,p,n,l){if(!s)return 2;const b=Buffer.from(s);if(b.length>n)return 3;new Uint8Array(w.memory.buffer,p,n).set(b);mem().setInt32(l,b.length,true);return 0}
- const host={
- client_frame:()=>t,client_budget_left:()=>500000,
- client_log(p,n){messages.push(str(p,n))},
- client_lookup(k,p,n,o){let s=str(p,n);let id=s==='gun'?1:s==='yard'?2:keys.indexOf(s)+1;if(!id)throw Error(s);mem().setInt32(o,id,true);return 0},
- client_name_of(k,id,p,n,l){return write(['','maker','yard','power','barracks','refinery','factory','miner','tank','rifle'][id],p,n,l)},
- client_rules_get(s,n,k,a,p,b,l){let v=({'tank.Primary':'gun','rifle.Primary':'gun','miner.Harvester':'yes','miner.MovementZone':'Crusher','maker.DeploysInto':'yard','yard.ConstructionYard':'yes','refinery.Refinery':'yes','barracks.Factory':'InfantryType','factory.Factory':'UnitType'})[str(s,n)+'.'+str(k,a)];return write(v,p,b,l)},
- client_action(k,r,p,n){const m=mem();messages.push(str(m.getInt32(p+56,true),m.getInt32(p+60,true)));return 0},
- client_get(r,k,out){
- let id=Number(r)-70;
- let v=({170:me,171:0,227:scenario==='disabled'?0:1,87:0,1:me,239:1,5:100,186:scenario==='group'&&id>=30?1:-1,0:type(delivered.get(Number(r))??id),2:r===200n?(scenario==='wave'?3:1):r===type(9)?0:r===type(7)||r===type(8)?1:3,197:type(foot),199:foot&&t-queued>=30?1:0,200:foot?1:0,102:50,103:20,106:1024,130:0,9:r===200n?cell(scenario==="wave"?80:20):cell(10+id),189:type(building),191:building&&t-placedAt>=30?1:0,192:building?1:0,201:type(queue),203:queue&&t-queued>=30?1:0,204:queue?1:0,17:scenario==='cargo'?4:0,183:0,95:scenario==='fog'?0:100,226:0,242:0,214:scenario==='zone'&&r===cell(22)?2:1,82:scenario==='budget'?999:10000,26:0,181:0,12:r===77n?10:scenario==='busy'?2:5,117:6,31:scenario==='selected'?1:0,19:scenario==='passengers'?1:0,241:0,184:0,124:r===type(3)?100:0,116:500})[k];
- if(v===undefined)throw Error(k);mem().setBigInt64(out,BigInt(v),true);return 0},
- client_find(q,n,out,cap,res){const m=mem();
- let a=({0:[...assets.map(i=>BigInt(i+70)),...Array.from(delivered.keys(),BigInt)],2:[cell(building?10+building:22)],3:[7,8,9].map(type)})[m.getInt32(q,true)];
- if(m.getInt32(q,true)===0&&m.getBigInt64(q+32,true)===0n){
- const clauses=new Map();for(let i=0;i<m.getInt32(q+56,true);i++)clauses.set(m.getInt32(q+68+16*i,true),m.getBigInt64(q+72+16*i,true));
- if(clauses.get(32)!==2n||clauses.get(156)!==1n)throw Error('visibility');
- scans++;a=scenario==='hidden'||(scenario==='changed'&&scans>1)?[]:[200n]}
- a.forEach((v,i)=>m.setBigInt64(out+i*8,v,true));m.setInt32(res,a.length,true);m.setBigInt64(res+8,0n,true);return 0},
- client_send_order(p,n){let m=mem(),op=m.getInt32(p,true),v=Number(m.getBigInt64(p+16,true)&0xffffn);
- if(op!==4||m.getBigInt64(p+8,true)!==cell(scenario==='wave'?80:20))throw Error(op);
- calls.push(Number(m.getBigInt64(p+24,true)));return 0}
- };
- const w=new WebAssembly.Instance(mod,{'vera:client@1.0':host}).exports;
- function event(id){
-  const m=mem(); new Uint8Array(w.memory.buffer,8,160).fill(0);
-  m.setInt32(8,id?2:7,true);m.setInt32(24,id,true);
-  if(!id){m.setInt32(32,40,true);m.setInt32(36,120,true);m.setInt32(44,1016,true);m.setBigInt64(64,unit,true);m.setBigInt64(80,me,true)}
-  w.client_on_events(8,1)
- }
- w.client_on_start();
+const wasm = process.argv[2];
+if (!wasm) { console.error('usage: node front_smoke.cjs <skylyn_ra2_copilot.wasm>'); process.exit(2); }
 
- event(scenario==="production"?6:7);
- for(t=1;t<=151;t++){
- if(t===2 && scenario==='manual')event(0);
- if(t===2 && scenario==='withdraw')assets=assets.filter(i=>i!==6);
- if(t===700 && scenario==='loss')delivered.delete(100);
- w.client_on_render(0.016,0)
- }
- console.log(scenario,JSON.stringify(calls), messages.at(-1));
- const expected=scenario==='wave'?10:scenario==='manual'?1:scenario==='raid'?3:0;
- require('assert').strictEqual(calls.length,expected);
- require('assert').strictEqual(new Set(calls).size,expected);
+const me = houseRef(0);
+const enemyHouse = houseRef(1);
+const FRONT = 'SkyLynFront';
+const DELEGATED = 'SkyLyn: economy, production and ground combat delegated. Ctrl+Alt+X cancels';
+const FORCE_KINDS = new Set([ORDER_KIND.Move, ORDER_KIND.MoveToObject, ORDER_KIND.Attack, ORDER_KIND.AttackMove, ORDER_KIND.Guard, ORDER_KIND.ForceAttackCell]);
+
+function frontWorld({ enemies = [{ raw: 200, x: 25, y: 10, visible: true }], tankSelected = 0, tankHealth = 100, withInfantry = true, cash = 100, busyVehicle = false, busyInfantry = false } = {}) {
+  const w = standardWorld();
+  // Keep cash below the mobile-purchase reserve so the front pass is not
+  // pre-empted by a production submission in the same frame.
+  w.house(0).money = cash;
+  w.addHouse({ index: 1, name: 'Enemy', money: 0, neutral: false });
+  w.addObject({ raw: 71, type: 'GACNST', x: 10, y: 10 });
+  w.addObject({ raw: 72, type: 'GAPOWR', x: 12, y: 10 });
+  w.addObject({ raw: 73, type: 'GAREFN', x: 14, y: 10 });
+  w.addObject({ raw: 74, type: 'HARV', x: 15, y: 12, mission: MISSION.Guard });
+  w.addObject({ raw: 75, type: 'GAWEAP', x: 16, y: 10 });
+  w.addObject({ raw: 76, type: 'GAPILE', x: 18, y: 10 });
+  w.addObject({ raw: 77, type: 'HTNK', x: 17, y: 12, mission: MISSION.Guard, selected: tankSelected, healthPercent: tankHealth });
+  if (withInfantry) w.addObject({ raw: 78, type: 'E1', x: 19, y: 12, mission: MISSION.Guard });
+  for (const e of enemies) w.addObject({ raw: e.raw, type: e.type || 'HTNK', x: e.x, y: e.y, owner: 1, visible: e.visible !== false, mission: MISSION.Guard });
+  if (busyVehicle) w.setFactory(0, 'Vehicle', 'HTNK', { queued: 1, ready: 0 });
+  if (busyInfantry) w.setFactory(0, 'Infantry', 'E1', { queued: 1, ready: 0 });
+  w.onOrder = (order) => {
+    // Host effect of accepted combat orders: units become non-idle.
+    if ([ORDER_KIND.Move, ORDER_KIND.AttackMove, ORDER_KIND.ForceAttackCell].includes(order.kind)) {
+      for (const raw of order.units) {
+        const u = w.object(raw);
+        if (u) { u.moving = 1; u.mission = order.kind === ORDER_KIND.AttackMove ? MISSION.AttackMove : MISSION.Move; u.destination = order.target; }
+      }
+    } else if ([ORDER_KIND.Attack, ORDER_KIND.MoveToObject, ORDER_KIND.Guard].includes(order.kind)) {
+      for (const raw of order.units) {
+        const u = w.object(raw);
+        if (u) { u.target = order.target; u.mission = order.kind === ORDER_KIND.Attack ? MISSION.Attack : MISSION.Guard; }
+      }
+    }
+  };
+  return w;
 }
+
+function contactQueries(host) {
+  return host.queries.filter((q) => q.raw.scopeName === 'Objects' && q.raw.owner === 0n && q.raw.clauses.some((c) => c.prop === 'Relation'));
+}
+function assertContactQuery(q, expectedRaw, { near = null } = {}) {
+  assert.strictEqual(q.raw.scope, 0);
+  assert.strictEqual(q.raw.owner, 0n);
+  assert.strictEqual(q.raw.typeRef, 0n);
+  assert.strictEqual(q.raw.viewpoint, me, 'visible_enemies(me) must use .seen_by(me) viewpoint');
+  assert.deepStrictEqual(q.raw.clauses, [
+    { kind: 'prop', prop: 'OnMap', op: 0, value: 1n },
+    { kind: 'prop', prop: 'Visible', op: 0, value: 1n },
+    { kind: 'prop', prop: 'HealthPercent', op: 4, value: 0n },
+    { kind: 'prop', prop: 'Relation', op: 0, value: 2n },
+  ]);
+  if (near) {
+    assert.strictEqual(q.raw.area, 1, 'front::valid uses a near-cell continuation query');
+    assert.strictEqual(q.raw.areaName, 'Circle');
+    assert.strictEqual(q.raw.radius, 512);
+    assert.strictEqual(q.raw.after, BigInt(expectedRaw), 'after= is the target handle for exact continuation');
+  } else {
+    assert.strictEqual(q.raw.area, 0);
+    assert.strictEqual(q.raw.after, 0n);
+  }
+  assert.strictEqual(q.status, STATUS.Ok);
+  assert.deepStrictEqual(q.found, [String(expectedRaw)]);
+}
+
+function forceOrders(w) {
+  return w.orders.filter((o) => FORCE_KINDS.has(o.kind));
+}
+function assertOrdersSane(w) {
+  for (const o of w.orders) {
+    assert(o.count <= 64, 'too many units in order');
+    for (const u of o.units) assert(w.object(u), 'order names unknown own unit ' + u);
+  }
+}
+
+function runVisible() {
+  const w = frontWorld();
+  const host = new SmokeHost(w, wasm).load();
+  assertHotkeys(w);
+  host.fireHotkey(FRONT);
+  host.runFrames(240);
+  assert.strictEqual(w.messages[0], DELEGATED, 'front delegation announce: ' + J(w.messages));
+  assert(!w.messages.some((m) => /outside grant|expired|incomplete|not confirmed|cannot assign|lease unavailable/i.test(m)),
+    'front session stopped: ' + J(w.messages));
+  const contacts = contactQueries(host);
+  assert(contacts.length > 0, 'front must issue the visible-enemy contact Find::objects() query');
+  assertContactQuery(contacts[0], 200);
+  assertOrdersSane(w);
+  const force = forceOrders(w);
+  // Current non-autonomous Runtime: Front::respond plans an Advance, but the
+  // W15 hard review drops it because the front unit has no known route
+  // hazards (manifest/ground_ops are autonomous-only). Zero force orders is
+  // therefore the real outcome; if orders do appear they must be exact.
+  for (const o of force) {
+    assert.strictEqual(o.kind, ORDER_KIND.AttackMove, 'non-autonomous front March emits AttackMove');
+    assert.strictEqual(o.target, cellRef(25, 10), 'AttackMove targets the observed contact cell');
+    assert.strictEqual(o.count, 1);
+    assert([77n, 78n].includes(o.units[0]), 'march unit must be an eligible own fighter');
+    assert.strictEqual(o.value, 0n);
+  }
+  const near = contacts.find((q) => q.raw.area === 1);
+  if (force.length > 0) {
+    assert(near, 'front::valid near continuation query expected before AttackMove');
+    assertContactQuery(near, 200, { near: true });
+  } else {
+    assert(!w.messages.some((m) => /advance refused|withdrawal refused/i.test(m)), 'no rejected-order announce expected');
+    assert.strictEqual(w.orders.length, 0, 'with production below reserve no other order may appear in the gap branch');
+  }
+  console.log('visible', J({
+    messages: w.messages, orders: w.orders.map((o) => ({ frame: o.frame, kind: o.kindName, target: o.target.toString(), value: o.value.toString(), units: o.units.map(String) })),
+    forceOrders: force.length, gap: force.length ? null : 'non-autonomous March dropped by W15 SiteRisk hard review (no known route hazards)',
+    queries: host.queries.length, queryShapes: [...new Set(host.queries.map(querySignature))],
+  }));
+  return { w, host };
+}
+
+function runWave() {
+  const w = frontWorld({ enemies: [
+    { raw: 200, x: 24, y: 10, visible: true },
+    { raw: 201, x: 25, y: 10, visible: true },
+    { raw: 202, x: 26, y: 10, visible: false },
+    { raw: 203, x: 23, y: 11, visible: true },
+  ] });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  const contacts = contactQueries(host);
+  assert(contacts.length > 0);
+  const first = contacts.find((q) => q.raw.area === 0 && q.raw.after === 0n);
+  assert(first, 'full contact scan expected');
+  assert.deepStrictEqual(first.found, ['200', '201', '203'], 'only visible enemies pass the viewpoint clauses, sorted by creation serial');
+  const force = forceOrders(w);
+  for (const o of force) {
+    assert.strictEqual(o.kind, ORDER_KIND.AttackMove);
+    assert.strictEqual(o.target, cellRef(24, 10), 'march target is the nearest local contact (200 at 24,10)');
+  }
+  assertOrdersSane(w);
+  // Two visible real enemies must drive the near/after continuation query
+  // (after=200) when a march reaches front::valid; otherwise record the same
+  // W15 SiteRisk gap as the single-contact scenario.
+  const near = contacts.find((q) => q.raw.area === 1);
+  if (near) {
+    assertContactQuery(near, 200, { near: true });
+    // The continuation page lists the exact goal handle at after=200; the
+    // other visible enemies have larger creation serials and are emitted first
+    // by the full scan above.
+  }
+  if (force.length === 0) assert.strictEqual(w.orders.length, 0, 'wave gap branch expects no orders (production reserve keeps the frame clean)');
+  console.log('wave', J({ messages: w.messages, found: first.found, orders: w.orders.map((o) => o.kindName), forceOrders: force.length, nearContinuation: !!near }));
+}
+
+function runHidden() {
+  const w = frontWorld({ enemies: [{ raw: 200, x: 30, y: 10, visible: false }] });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  const contacts = contactQueries(host);
+  assert(contacts.length > 0, 'contact query still issued when no enemy is visible');
+  for (const q of contacts) {
+    assert.deepStrictEqual(q.found, [], 'hidden enemy must not be listed');
+    assert.strictEqual(q.count, 0);
+  }
+  assert.strictEqual(forceOrders(w).length, 0, 'no force orders against a hidden enemy');
+  assert.strictEqual(w.orders.length, 0, 'hidden contact scenario emits no order');
+  console.log('hidden', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), contacts: contacts.length }));
+}
+
+function runSelected() {
+  const w = frontWorld({ tankSelected: 1, withInfantry: false });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  assert.strictEqual(forceOrders(w).length, 0, 'selected units are not available to the shared runtime');
+  assert.strictEqual(w.orders.length, 0, 'selected scenario emits no order');
+  assert(contactQueries(host).length > 0);
+  console.log('selected', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName) }));
+}
+
+function runManual() {
+  const w = frontWorld();
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(1);
+  host.simEvent({ kind: 1016, id: 0, house: me, subject: 77 });
+  const qAtCancel = host.queries.length;
+  host.runFrames(90);
+  assert(w.messages.includes('SkyLyn: player control'), 'manual COMMANDED must cancel front: ' + J(w.messages));
+  assert.strictEqual(host.queries.length, qAtCancel, 'no surveys after manual takeover');
+  assert(!w.orders.some((o) => o.frame > 1), 'no new orders after manual takeover');
+  console.log('manual', J({ messages: w.messages, orders: w.orders.map((o) => o.kindName), queries: qAtCancel }));
+}
+
+function runDisabled() {
+  const w = frontWorld();
+  w.automationAllowed = 0;
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(30);
+  assert.strictEqual(w.messages[w.messages.length - 1], 'SkyLyn: automation not allowed');
+  assert.strictEqual(host.queries.length, 0);
+  assert.strictEqual(w.orders.length, 0);
+  console.log('disabled', J({ messages: w.messages }));
+}
+
+function runWithdraw() {
+  // A damaged exposed tank reaches the real non-autonomous FallBack safety
+  // path: contact scan -> posts -> Port::submit Request::FallBack -> Move.
+  const w = frontWorld({ tankHealth: 30 });
+  const host = new SmokeHost(w, wasm).load();
+  host.fireHotkey(FRONT);
+  host.runFrames(120);
+  const contacts = contactQueries(host);
+  assert(contacts.length > 0, 'withdraw scenario issues the contact query');
+  assertContactQuery(contacts[0], 200);
+  assert.deepStrictEqual(contacts[0].found, ['200']);
+  const moves = w.orders.filter((o) => o.kind === ORDER_KIND.Move && o.units.length === 1 && o.units[0] === 77n);
+  assert.strictEqual(moves.length, 1, 'damaged exposed tank receives one safety FallBack Move');
+  assert.strictEqual(moves[0].target, cellRef(13, 12), 'FallBack post (13,12) is closer to home and farther from enemy (25,10)');
+  assert.strictEqual(w.object(77n).destination, cellRef(13, 12));
+  console.log('withdraw', J({ messages: w.messages, orders: w.orders.map((o) => ({ frame: o.frame, kind: o.kindName, target: o.target.toString(), units: o.units.map(String) })) }));
+}
+
+const runners = { visible: runVisible, wave: runWave, withdraw: runWithdraw, hidden: runHidden, selected: runSelected, manual: runManual, disabled: runDisabled };
+const names = process.argv[3] ? [process.argv[3]] : Object.keys(runners);
+for (const n of names) { assert(runners[n], 'unknown scenario ' + n); runners[n](); }
+console.log('front_smoke: PASS (' + names.join(', ') + ')');

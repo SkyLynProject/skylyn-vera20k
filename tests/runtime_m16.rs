@@ -8,9 +8,9 @@ fn who(n:i64)->Identity{Identity{id:id(n),ty:100+n}}
 fn anchor()->Pad{Pad{id:id(8),ty:8,at:p(22,10)}}
 fn actor(n:i64,k:Kind,at:Post)->Actor{Actor{who:who(n),at,kind:k,intent:Intent::Idle,target:0,destination:0,hp:100}}
 fn manifest(raws:&[i64])->Manifest{Manifest::new(raws.iter().map(|&n|(n,who(n).ty)).collect()).unwrap()}
-fn neutral()->Site{Site{mode:Mode::Garrison,raw:90,ty:190,owner:2,at:p(9,10),own:None,hp:100,cargo:None,space:-1}}
+fn neutral()->Site{Site{mode:Mode::Garrison,raw:90,ty:190,owner:2,at:p(9,10),own:None,hp:100,cargo:None,space:-1,capacity:8}}
 fn owned(mode:Mode,raws:&[i64],hp:u16,at:Post)->Site{
-    Site{mode,raw:90,ty:190,owner:1,at,own:Some(id(90)),hp,cargo:Some(manifest(raws)),space:5-raws.len() as i64}
+    Site{mode,raw:90,ty:190,owner:1,at,own:Some(id(90)),hp,cargo:Some(manifest(raws)),space:5-raws.len() as i64,capacity:5}
 }
 fn setup(actors:Vec<Actor>,site:Site)->HostSnapshot{
     let assets:Vec<_>=[Role::Yard,Role::Building(Item::Power),Role::Building(Item::Barracks),
@@ -22,12 +22,12 @@ fn setup(actors:Vec<Actor>,site:Site)->HostSnapshot{
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(people.iter().map(|a|(a.id,a.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(people.iter().map(|a|(a.id,Domain::Forces))).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth,assets,offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:None};
     f.aux_production.specialists=Some(Frame{at:1,complete:true,actors,carriers:vec![],targets:vec![],choices:vec![],
-        groups:group::Frame{sites:vec![site],..Default::default()}});f
+        sea_landings:vec![],groups:group::Frame{sites:vec![site],..Default::default()}});f
 }
 fn sf(f:&mut HostSnapshot)->&mut Frame{f.aux_production.specialists.as_mut().unwrap()}
 fn tick(f:&mut HostSnapshot,d:u64){f.now+=d;f.stamp.tick=f.now;let now=f.now;sf(f).at=now;}
@@ -81,8 +81,31 @@ fn fill(f:&mut HostSnapshot,r:&mut Runtime,s:&mut Sink,mode:Mode){
 }
 #[test]fn manifest_is_sorted_unique_and_bounded(){
     assert_eq!(manifest(&[21,20]),manifest(&[20,21]));
-    assert!(Manifest::new(vec![(7,4),(7,5)]).is_none());
-    assert!(Manifest::new(vec![(1,1),(2,2),(3,3),(4,4)]).is_none());
+    assert!(Manifest::new(vec![(7,4),(7,5)]).is_none(),"identity must remain unique");
+    // DR-12H-02: four unique members are no longer rejected by a fixed MAX=3;
+    // actual boarding capacity is enforced dynamically per Site (capacity/space/SizeLimit).
+    let four=Manifest::new(vec![(1,1),(2,2),(3,3),(4,4)]).expect("four unique rows fit engineering storage");
+    assert_eq!(four.len(),4);
+    assert!(four.valid());
+    // Engineering storage safety bound remains (not a gameplay capacity cap).
+    let overflow=(1..=17).map(|n|(n,n)).collect::<Vec<_>>();
+    assert!(Manifest::new(overflow).is_none(),"manifest storage safety bound stays finite");
+}
+#[test]fn dynamic_group_capacity_uses_site_capacity_not_fixed_three(){
+    // Native/rule capacity 5 accepts want=5 (the old fixed MAX=3 rejected it).
+    let mut f=setup(vec![actor(20,Kind::Infantry,p(8,10))],owned(Mode::Garrison,&[],100,p(9,10)));
+    board(&mut f,20,5);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0.len(),1);
+    // Dynamic per-site capacity 2 rejects want=3 without any fixed policy cap.
+    let mut f=setup(vec![actor(20,Kind::Infantry,p(8,10))],owned(Mode::Garrison,&[],100,p(9,10)));
+    sf(&mut f).groups.sites[0].capacity=2;
+    sf(&mut f).groups.sites[0].space=2;
+    board(&mut f,20,3);
+    let mut r=rt();let mut s=Sink::default();
+    assert_ne!(r.advance(&f,&mut s),Report::Submitted);
+    assert!(s.0.is_empty());
 }
 #[test]fn garrison_requires_registered_events_and_complete_domain(){
     let mut f=garrison();let mut r=Runtime::new(1,1,1);let mut s=Sink::default();
@@ -99,7 +122,7 @@ fn fill(f:&mut HostSnapshot,r:&mut Runtime,s:&mut Sink,mode:Mode){
 }
 #[test]fn garrison_native_hint_and_missing_actor_are_not_occupancy(){
     let mut f=garrison();let mut r=rt();let mut s=Sink::default();r.advance(&f,&mut s);
-    assert!(r.receipt(NativeReceipt{tick:1,subject:20,code:17,other:90,cell:0,type_id:0,result:Ok(())}));
+    assert!(r.receipt(NativeReceipt{command_id:0,tick:1,subject:20,code:17,other:90,cell:0,type_id:0,result:Ok(())}));
     tick(&mut f,120);away(&mut f,20);show_site(&mut f,owned(Mode::Garrison,&[20],100,p(9,10)));
     assert_ne!(r.advance(&f,&mut s),Report::Observed);assert!(r.group_plans().is_empty());
 }
@@ -166,13 +189,97 @@ fn fill(f:&mut HostSnapshot,r:&mut Runtime,s:&mut Sink,mode:Mode){
     assert!(r.mobility_ferry_goals().is_empty());
 }
 #[test]fn timeout_and_suspension_retain_exact_group_raw_quarantine(){
-    let mut f=garrison();let mut r=rt();let mut s=Sink::default();r.advance(&f,&mut s);tick(&mut f,1000);
-    sf(&mut f).choices.clear();r.advance(&f,&mut s);
-    let mut state=r.suspend_production();assert!(state.transport_event(event(f.now+1,20,Transfer::Entered,Mode::Garrison,1)));
+    let mut f=garrison();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    // DR-12H-08/F4: suspend before timeout so the exact raw quarantine and
+    // transport-event filter still survive a same-house restore.
+    tick(&mut f,120);
+    let mut state=r.suspend_production();
+    assert!(state.transport_event(event(f.now+1,20,Transfer::Entered,Mode::Garrison,1)));
     let mut next=rt();next.restore_production(state);tick(&mut f,120);
     assert_eq!(next.specialist_blocked(),vec![20,90]);away(&mut f,20);
     show_site(&mut f,owned(Mode::Garrison,&[20],100,p(9,10)));
     assert_eq!(next.advance(&f,&mut s),Report::Observed);assert_eq!(s.0.len(),1);
+}
+#[test]
+fn group_board_pending_survives_limbo_passenger_without_loss_fact(){
+    let mut f=garrison();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);sf(&mut f).choices.clear();
+    // F3: temporary limbo (absence from own handles/types) is not a loss fact.
+    away(&mut f,20);
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.specialist_blocked(),vec![20,90]);
+    assert_eq!(s.0.len(),1);
+    // Same ActorId returns on-map; the pending quarantine remains intact.
+    returned(&mut f,20,Kind::Infantry,p(8,10),false);
+    tick(&mut f,120);
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.specialist_blocked(),vec![20,90]);
+    // Exact Enter event + owned cargo completes the preserved obligation.
+    away(&mut f,20);tick(&mut f,120);
+    show_site(&mut f,owned(Mode::Garrison,&[20],100,p(9,10)));
+    assert!(r.transport_event(event(f.now-1,20,Transfer::Entered,Mode::Garrison,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(!r.group_plans().is_empty());
+}
+#[test]fn group_timeout_retires_scope_clears_pending_and_allows_resubmit(){
+    let mut f=garrison();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,1000);sf(&mut f).choices.clear();
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.specialist_blocked().is_empty(),"timed-out group scope must not stay blocked");
+    assert!(r.group_plans().is_empty());
+    assert_eq!(s.0.len(),1,"timeout never completes or resubmits by itself");
+    // Same actor/site can be submitted again as a fresh bounded attempt.
+    board(&mut f,20,2);
+    tick(&mut f,1);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0.len(),2);
+}
+#[test]
+fn timeout_then_late_entered_does_not_reopen_or_match_fresh_group_pending(){
+    let mut f=garrison();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    let old_attempt=r.group_attempt(Mode::Garrison).expect("first pending generation");
+    tick(&mut f,1000);sf(&mut f).choices.clear();
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_attempt(Mode::Garrison).is_none());
+    assert!(r.group_plans().is_empty());
+    assert!(!r.active_pending(CommandScope::SpecialistGarrison));
+    assert!(r.specialist_blocked().is_empty());
+    assert_eq!(r.group_stale_events(),0);
+    // Fresh pending receives a distinct exact generation.
+    board(&mut f,20,2);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    let fresh=r.group_attempt(Mode::Garrison).expect("fresh pending generation");
+    assert_ne!(fresh,old_attempt);
+    assert_eq!(s.0.len(),2);
+    // Duplicate submission while fresh pending exists stays blocked.
+    board(&mut f,20,2);
+    assert_ne!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0.len(),2);
+    tick(&mut f,120);sf(&mut f).choices.clear();
+    // The old Entered carries a timestamp that would fit the fresh attempt;
+    // exact generation mismatch rejects it and only bumps diagnostics.
+    let late=event(f.now-1,20,Transfer::Entered,Mode::Garrison,1);
+    assert!(!r.group_transport_event(late,old_attempt));
+    assert_eq!(r.group_stale_events(),1);
+    assert_eq!(r.group_attempt(Mode::Garrison),Some(fresh));
+    assert!(r.group_plans().is_empty());
+    // After retirement, an uncorrelated raw event cannot prove generation.
+    assert!(!r.transport_event(late));
+    assert_eq!(r.group_stale_events(),2);
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_plans().is_empty());
+    // Exact current-generation receipt is still accepted and completes.
+    assert!(r.group_transport_event(late,fresh));
+    assert_eq!(r.group_stale_events(),2);
+    away(&mut f,20);show_site(&mut f,owned(Mode::Garrison,&[20],100,p(9,10)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_attempt(Mode::Garrison).is_none());
+    assert_eq!(r.group_plan_attempt(Mode::Garrison),Some(fresh));
+    assert_eq!(r.group_plans()[0].attempt,fresh);
 }
 #[test]fn enemy_capture_needs_exact_live_ownership_then_records_prize(){
     let mut f=setup(vec![actor(20,Kind::Engineer,p(8,10))],neutral());
@@ -185,4 +292,204 @@ fn fill(f:&mut HostSnapshot,r:&mut Runtime,s:&mut Sink,mode:Mode){
     sf(&mut f).targets=vec![Target{owner:1,own:Some(id(90)),..t}];
     assert_eq!(r.advance(&f,&mut s),Report::Observed);assert_eq!(r.captured_sites(f.now)[0].id,id(90));
     assert!(r.captured_sites(f.now+3600).is_empty());
+}
+#[test]fn combat_carrier_boards_sequentially_without_ferry_travel_and_releases_exact_manifest(){
+    let mut f=setup(vec![actor(20,Kind::Engineer,p(8,10)),actor(21,Kind::Infantry,p(9,9))],
+        owned(Mode::Combat,&[],100,p(9,10)));
+    board(&mut f,20,3);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0.len(),1);
+    match &s.0[0].1{Order::Specialist{action:Action::GroupBoard{q},..}=>{
+        assert_eq!(q.site.mode,Mode::Combat);assert!(q.anchor.is_none());},
+        _=>panic!("expected a Combat GroupBoard Enter order")}
+    tick(&mut f,120);away(&mut f,20);show_site(&mut f,owned(Mode::Combat,&[20],100,p(9,10)));
+    assert!(r.transport_event(event(f.now-1,20,Transfer::Entered,Mode::Combat,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.group_plans()[0].manifest(),manifest(&[20]));
+    assert!(!r.group_plans()[0].travel);
+    // A loaded combat carrier stays available for ordinary combat.
+    assert!(!r.specialist_blocked().contains(&90));
+    tick(&mut f,120);board(&mut f,21,3);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);away(&mut f,21);show_site(&mut f,owned(Mode::Combat,&[20,21],100,p(9,10)));
+    assert!(r.transport_event(event(f.now-1,21,Transfer::Entered,Mode::Combat,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.group_plans()[0].manifest(),manifest(&[20,21]));
+    tick(&mut f,120);unload(&mut f,3);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);show_site(&mut f,owned(Mode::Combat,&[],100,p(9,10)));
+    returned(&mut f,20,Kind::Engineer,p(8,10),true);returned(&mut f,21,Kind::Infantry,p(9,9),true);
+    for n in [20,21]{assert!(r.transport_event(event(f.now-1,n,Transfer::Exited,Mode::Combat,1)));}
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_plans().is_empty());
+    assert!(r.mobility_ferry_goals().is_empty());
+}
+#[test]
+fn multi_passenger_land_air_transport_tracks_manifest_unload_and_late_receipts(){
+    let mut f=setup(vec![actor(20,Kind::Infantry,p(8,10)),actor(21,Kind::Engineer,p(9,9))],
+        owned(Mode::Transport,&[],100,p(9,10)));
+    board(&mut f,20,3);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);away(&mut f,20);show_site(&mut f,owned(Mode::Transport,&[20],100,p(9,10)));
+    assert!(r.transport_event(event(f.now-1,20,Transfer::Entered,Mode::Transport,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.group_plans()[0].manifest(),manifest(&[20]));
+    tick(&mut f,120);board(&mut f,21,3);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);away(&mut f,21);show_site(&mut f,owned(Mode::Transport,&[20,21],100,p(9,10)));
+    assert!(r.transport_event(event(f.now-1,21,Transfer::Entered,Mode::Transport,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.group_plans()[0].manifest(),manifest(&[20,21]));
+    // Partial unloading is not completion; a second exact exit is required.
+    tick(&mut f,120);unload(&mut f,3);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);show_site(&mut f,owned(Mode::Transport,&[],100,p(9,10)));
+    returned(&mut f,20,Kind::Infantry,p(8,10),true);returned(&mut f,21,Kind::Engineer,p(9,9),true);
+    assert!(r.transport_event(event(f.now-1,20,Transfer::Exited,Mode::Transport,1)));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(!r.group_plans().is_empty());
+    tick(&mut f,120);
+    assert!(r.transport_event(event(f.now-1,21,Transfer::Exited,Mode::Transport,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_plans().is_empty());
+    // A late receipt after the retired/completed group is rejected.
+    assert!(!r.transport_event(event(f.now+1,20,Transfer::Exited,Mode::Transport,1)));
+}
+#[test]
+fn transport_recovers_untracked_exact_preload_and_accepts_bounded_turret_keep_remainder(){
+    // No prior Board plan (save/load, InitialPayload, externally preloaded own
+    // carrier): Host-verified exact cargo/count/owner is sufficient to recover.
+    let mut f=setup(vec![],owned(Mode::Transport,&[20,21],100,p(9,10)));
+    sf(&mut f).groups.unload_keep.insert(90,1);
+    unload(&mut f,2);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0.len(),1,"exact verified preload must be recoverable without a prior Board plan");
+    match &s.0[0].1{Order::Specialist{action:Action::GroupUnload{q},..}=>{
+        assert_eq!(q.site.mode,Mode::Transport);assert_eq!(q.want,2);assert!(q.anchor.is_none());
+    }_=>panic!("expected recovered GroupUnload order")}
+    assert!(r.group_plans().is_empty());
+    tick(&mut f,120);
+    // One passenger exited; native UnloadKeep may keep the remaining one.
+    show_site(&mut f,owned(Mode::Transport,&[21],100,p(9,10)));
+    returned(&mut f,20,Kind::Infantry,p(8,10),true);
+    assert!(r.transport_event(event(f.now-1,20,Transfer::Exited,Mode::Transport,1)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_attempt(Mode::Transport).is_none());
+    assert!(!r.specialist_blocked().contains(&90));
+    // The kept member had no exit receipt and stays cargo; this is bounded
+    // remainder completion, never a fabricated all-empty receipt.
+    assert!(sf(&mut f).groups.sites[0].cargo.is_some_and(|c|c.len()==1));
+}
+#[test]
+fn recovered_transport_unload_rejects_unexplained_cargo_or_kept_exit_receipt(){
+    let mut f=setup(vec![],owned(Mode::Transport,&[20,21],100,p(9,10)));
+    sf(&mut f).groups.unload_keep.insert(90,1);
+    unload(&mut f,2);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);
+    // Two remain, exceeding the bounded keep capacity of one.
+    show_site(&mut f,owned(Mode::Transport,&[20,21],100,p(9,10)));
+    returned(&mut f,20,Kind::Infantry,p(8,10),true);
+    assert!(r.transport_event(event(f.now-1,20,Transfer::Exited,Mode::Transport,1)));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_attempt(Mode::Transport).is_some());
+    tick(&mut f,120);
+    // The remaining member must not carry an exit receipt; an inconsistent
+    // kept-exit bit cannot be treated as completion.
+    show_site(&mut f,owned(Mode::Transport,&[21],100,p(9,10)));
+    returned(&mut f,21,Kind::Engineer,p(9,9),true);
+    assert!(r.transport_event(event(f.now-1,21,Transfer::Exited,Mode::Transport,1)));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.group_attempt(Mode::Transport).is_some());
+}
+#[test]
+fn specialist_lifecycle_facts_end_impossible_pending_without_success(){
+    // (a) carrier-side PassengerRemoved mirror contradicts a pending Board.
+    let mut f=setup(vec![actor(20,Kind::Engineer,p(8,10))],owned(Mode::Ferry,&[],100,p(9,10)));
+    board(&mut f,20,2);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);sf(&mut f).choices.clear();
+    assert!(r.passenger_changed(f.now-1,90,20,0,false,false));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(!r.active_pending(CommandScope::SpecialistConvoy));
+    assert_eq!(s.0.len(),1);
+    // (b) a post-command Birth on the same raw ends a pending Board identity.
+    let mut f=setup(vec![actor(20,Kind::Engineer,p(8,10))],owned(Mode::Ferry,&[],100,p(9,10)));
+    board(&mut f,20,2);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);sf(&mut f).choices.clear();
+    assert!(r.object_born(f.now-1,20,None));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(!r.active_pending(CommandScope::SpecialistConvoy));
+    assert_eq!(s.0.len(),1);
+    // (c) a Deployed transition of the carrier ends a pending Board.
+    let mut f=setup(vec![actor(20,Kind::Engineer,p(8,10))],owned(Mode::Ferry,&[],100,p(9,10)));
+    board(&mut f,20,2);
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);sf(&mut f).choices.clear();
+    assert!(r.object_deployed(f.now-1,90,None,true));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(!r.active_pending(CommandScope::SpecialistConvoy));
+    assert_eq!(s.0.len(),1);
+}
+#[test]
+fn group_lifecycle_removal_fact_abandons_trip_without_delivery(){
+    let mut f=convoy();let mut r=rt();let mut s=Sink::default();
+    fill(&mut f,&mut r,&mut s,Mode::Ferry);
+    assert_eq!(r.group_plans().len(),1);
+    tick(&mut f,30);
+    assert!(r.passenger_changed(f.now-1,90,20,0,false,false));
+    assert_ne!(r.advance(&f,&mut s),Report::Submitted);
+    assert!(r.group_plans().is_empty());
+    assert!(r.mobility_ferry_goals().is_empty());
+    assert_eq!(s.0.len(),2,"removal is not a delivery or a new command");
+}
+fn single_board_fixture()->HostSnapshot{
+    let mut f=setup(vec![actor(20,Kind::Infantry,p(8,10))],owned(Mode::Ferry,&[],100,p(9,10)));
+    sf(&mut f).carriers.push(Carrier{who:who(90),at:p(9,10),idle:true,hp:100,count:0,space:5,
+        passenger:None,landing:true});
+    sf(&mut f).choices=vec![Choice{who:who(20),at:p(8,10),
+        action:Action::Board{carrier:Identity{id:id(90),ty:190},anchor:anchor()},utility:1000}];
+    f
+}
+#[test]
+fn single_transport_lifecycle_facts_end_pending_and_abandon_trip(){
+    // A Born fact with the pending passenger raw ends a single Board scope.
+    let mut f=single_board_fixture();
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0.len(),1);
+    match &s.0[0].1{Order::Specialist{action:Action::Board{..},..}=>{},
+        _=>panic!("expected a single Board Enter order")}
+    tick(&mut f,120);sf(&mut f).choices.clear();
+    assert!(r.object_born(f.now-1,20,None));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(!r.active_pending(CommandScope::SpecialistTransport));
+    assert_eq!(s.0.len(),1);
+    // A completed Board creates a trip; a PassengerRemoved mirror after
+    // boarding abandons the trip without arrival/delivery credit.
+    let mut f=single_board_fixture();
+    let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);
+    f.aux_production.specialists.as_mut().unwrap().carriers[0].count=1;
+    f.aux_production.specialists.as_mut().unwrap().carriers[0].passenger=Some(who(20));
+    away(&mut f,20);
+    assert!(r.transport_event(TransferEvent{at:f.now-1,kind:Transfer::Entered,passenger:20,
+        carrier:90,space:1,garrison:false}));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.specialist_trip().is_some());
+    tick(&mut f,30);
+    assert!(r.passenger_changed(f.now-1,90,20,0,false,false));
+    assert_ne!(r.advance(&f,&mut s),Report::Submitted);
+    assert!(r.specialist_trip().is_none());
+    assert!(r.mobility_ferry_goals().is_empty());
+    assert_eq!(s.0.len(),1,"abandonment is not a delivery or new command");
 }

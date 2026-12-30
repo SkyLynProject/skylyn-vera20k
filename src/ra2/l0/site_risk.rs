@@ -108,6 +108,14 @@ pub fn support_count(supports: &[Support], cell: Cell) -> usize {
     ).count()
 }
 
+/// Native quiet-home billet rank (orders.rs L1776-1781): prefer a post that
+/// covers real infrastructure, then a shorter walk, then avoid over-filling.
+/// Returns (not_asset, distance, assigned) so it can be used directly as an
+/// ordering key.
+pub fn quiet_billet_rank(asset:bool,assigned:usize,distance:i32)->(bool,i32,usize){
+    (!asset,distance,assigned)
+}
+
 /// Direct weapon coverage is an absolute veto. Nearby mobile pressure is
 /// graded and requires one more eligible local defender than pressure sources.
 pub fn acceptable(p: Pressure, support: usize) -> bool {
@@ -1448,5 +1456,10 @@ mod mind_control_site_risk_bridge_tests {
         assert!(enemy.dangerous_battery);
         assert_eq!(enemy.settlement_reach, 8);
     }
-
+    #[test]
+    fn quiet_billet_rank_prefers_real_coverage_then_nearby_then_unfilled(){
+        assert!(quiet_billet_rank(true,0,20)<quiet_billet_rank(false,0,4));
+        assert!(quiet_billet_rank(true,0,20)<quiet_billet_rank(true,0,80));
+        assert!(quiet_billet_rank(true,0,20)<quiet_billet_rank(true,2,20));
+    }
 }

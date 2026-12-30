@@ -9,7 +9,7 @@ thread_local! {
     static KINDS:std::cell::RefCell<BTreeMap<(i64,u8,bool),Kind>>=Default::default();
 }
 pub(super) fn invalidate(){KINDS.with(|c|c.borrow_mut().clear());}
-fn classified(c:Contact)->Kind{
+pub(super) fn classified(c:Contact)->Kind{
     let key=(c.ty,c.domain as u8,c.building);
     if let Some(k)=KINDS.with(|cache|cache.borrow().get(&key).copied()){return k;}
     let k=kind(c).unwrap_or(Kind::Unknown);
@@ -57,6 +57,9 @@ pub(super) fn project(me:House,t:&theater::Frame,now:u64)->Frame{
 /// map-valid public zone and own Revealed facts; do not inspect unseen
 /// obstruction, weapons, assets or occupancy. Actual moves use current sight.
 pub(super) fn frontier(units:&[Unit],bases:&[(u16,u16)],now:u64)->Vec<(CellKey,(u16,u16))>{
+    // H-09: a missing/unknown path grid is not walkable evidence; hold coordinate
+    // frontier candidates instead of guessing terrain.
+    if crate::adapter_facts::has_ground_grid()!=Ok(true){return vec![];}
     let mut candidates=units.iter().filter(|u|u.idle&&u.hp>=800&&u.interruptible).collect::<Vec<_>>();
     candidates.sort_by_key(|u|u.id);
     let len=candidates.len();
@@ -76,6 +79,7 @@ pub(super) fn frontier(units:&[Unit],bases:&[(u16,u16)],now:u64)->Vec<(CellKey,(
             let (Ok(x),Ok(y))=(u16::try_from(i32::from(u.xy.0)+dx*n),u16::try_from(i32::from(u.xy.1)+dy*n))else{continue;};
             if bases.iter().any(|&b|b.0.abs_diff(x).max(b.1.abs_diff(y))<=24){continue;}
             let cell=Cell::at(x,y);
+            if crate::adapter_facts::is_cell_in_playfield(cell)!=Ok(true){continue;}
             if client::get(cell,Prop::Revealed)==Ok(0)&&client::get(cell,zone)==Ok(z)&&!out.iter().any(|(c,_)|*c==CellKey(cell.0)){
                 out.push((CellKey(cell.0),(x,y)));
             }

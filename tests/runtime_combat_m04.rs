@@ -18,7 +18,7 @@ fn idle()->NativeIntent{NativeIntent{mission:Mission::Idle,target:0,destination:
     weapon_ready:Some(true),target_in_range:None,can_fire:None}}
 fn attacking(ready:bool)->NativeIntent{NativeIntent{mission:Mission::Attack,target:90,destination:0,
     weapon_ready:Some(ready),target_in_range:Some(true),can_fire:Some(ready)}}
-fn pair()->Pair{Pair{victim:target(),hp:200,answer:Some(ring(6)),incoming:Incoming::Direct(ring(6)),shooting_me:false}}
+fn pair()->Pair{Pair{engaged_by_target:false,victim:target(),hp:200,answer:Some(ring(6)),incoming:Incoming::Direct(ring(6)),shooting_me:false}}
 fn post(x:u16,y:u16)->Post{Post{cell:cell(x,y),xy:(x,y)}}
 fn census()->HostSnapshot{
     let assets:Vec<_>=[Role::Yard, Role::Building(Item::Power),Role::Building(Item::Barracks),
@@ -33,7 +33,7 @@ fn census()->HostSnapshot{
     auth.allowed.insert((u.id,Domain::Forces));
     let own_handles=assets.iter().map(|a|a.id.native).chain([u.id.native]).collect();
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain([(u.id,u.ty)]).collect();
-    HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,
         defense:Default::default(),aux_production:Default::default(),autonomous:true,power:Some(100),
         now:1,auth,assets,offers:vec![],cash:0,line:Line::Empty,site:None,district:None,
@@ -203,4 +203,73 @@ fn reversible_gateway_requires_exact_later_attempt_and_leaves_task_open(){
     assert!(g.observe_reversible(actor,task,1,&77,2));
     assert_eq!(g.last(actor).unwrap().state,AttemptState::EffectObserved);
     assert!(l2.task(task).unwrap().state.active());
+}
+
+
+fn round18_kite_fixture()->(HostSnapshot,Runtime,Orders){
+    let mut f=census();
+    slice(&mut f).pairs[0].answer=Some(ring(8));
+    slice(&mut f).pairs[0].incoming=Incoming::Direct(ring(2));
+    slice(&mut f).posts=vec![post(6,10)];
+    let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+    assert_eq!(r.advance(&f,&mut o),Report::Submitted);
+    next(&mut f,30);native(&mut f,attacking(true));
+    assert_eq!(r.advance(&f,&mut o),Report::Observed);
+    next(&mut f,30);native(&mut f,attacking(false));
+    assert_eq!(r.advance(&f,&mut o),Report::Submitted);
+    assert!(matches!(o.0[1],Order::CombatMove{style:Maneuver::Kite,..}));
+    (f,r,o)
+}
+fn round18_arrive(f:&mut HostSnapshot,r:&mut Runtime,o:&mut Orders,exact:bool){
+    next(f,15);
+    native(f,NativeIntent{mission:Mission::Move,
+        destination:if exact{cell(6,10).0}else{0},weapon_ready:Some(false),..idle()});
+    r.advance(f,o);
+    next(f,15);at(f,6,10);
+    native(f,NativeIntent{weapon_ready:Some(false),..idle()});
+    slice(f).posts.clear();
+    r.advance(f,o);
+    assert_eq!(o.0.len(),2);
+}
+
+#[test]
+fn round18_confirmed_kite_retains_target_during_reload_then_reacquires(){
+    let (mut f,mut r,mut o)=round18_kite_fixture();
+    round18_arrive(&mut f,&mut r,&mut o,true);
+    assert_eq!(r.combat_resume_target(id(20)),Some((90,900)));
+    next(&mut f,30);
+    r.advance(&f,&mut o);
+    assert_eq!(r.combat_resume_target(id(20)),Some((90,900)));
+    assert_eq!(o.0.len(),2);
+    next(&mut f,30);native(&mut f,idle());
+    assert_eq!(r.advance(&f,&mut o),Report::Submitted);
+    assert_eq!(o.0[2],Order::Engage{ty:70,at:cell(6,10),victim:target()});
+    assert_eq!(r.combat_resume_target(id(20)),None);
+}
+
+#[test]
+fn round18_zero_navcom_does_not_establish_kite_continuation(){
+    let (mut f,mut r,mut o)=round18_kite_fixture();
+    round18_arrive(&mut f,&mut r,&mut o,false);
+    assert_eq!(r.combat_resume_target(id(20)),None);
+}
+
+#[test]
+fn round18_resume_is_invalidated_by_expiry_foreign_order_or_type_change(){
+    for case in 0..4{
+        let (mut f,mut r,mut o)=round18_kite_fixture();
+        round18_arrive(&mut f,&mut r,&mut o,true);
+        assert_eq!(r.combat_resume_target(id(20)),Some((90,900)));
+        next(&mut f,if case==0{240}else{15});
+        match case{
+            0=>{},
+            1=>native(&mut f,NativeIntent{mission:Mission::Move,
+                destination:cell(9,9).0,..idle()}),
+            2=>{f.front.as_mut().unwrap().contacts[0].ty=901;slice(&mut f).pairs.clear();},
+            _=>{f.auth.allowed.remove(&(id(20),Domain::Forces));},
+        }
+        r.advance(&f,&mut o);
+        assert_eq!(r.combat_resume_target(id(20)),None,"case {case}");
+        assert_eq!(o.0.len(),2,"case {case}");
+    }
 }

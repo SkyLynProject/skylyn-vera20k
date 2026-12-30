@@ -18,7 +18,7 @@ fn frame(a:Actor,c:Option<Carrier>,action:Action,targets:Vec<Target>)->HostSnaps
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(people.iter().map(|a|(a.id,a.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(people.iter().map(|a|(a.id,Domain::Forces))).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth,assets,offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:None};
@@ -33,6 +33,15 @@ fn actor_away(f:&mut HostSnapshot){
 }
 fn board_frame()->HostSnapshot{frame(infantry(Kind::Infantry),Some(carrier()),Action::Board{carrier:who(21),anchor:anchor()},vec![])}
 fn target(k:TargetKind)->Target{Target{raw:91,ty:191,owner:2,at:p(9,10),hp:200,strength:400,kind:k,own:None}}
+// DR-12H-05 (Round23): non-Disarm Capture/Repair/Spy now use target-keyed
+// negative Deployment lanes; fixed Specialist* scopes remain only legacy
+// compatibility keys. These helpers query the exact dynamic lane written to
+// Gateway via the public Action::lane_scope helper, preserving the same
+// active/detached pending constraints (no assertion weakening).
+fn lane(action:Action)->CommandScope{action.lane_scope().expect("specialist lane scope")}
+fn capture_lane()->CommandScope{lane(Action::Capture{target:target(TargetKind::Capture)})}
+fn repair_lane()->CommandScope{lane(Action::Repair{target:target(TargetKind::Repair)})}
+fn spy_lane()->CommandScope{lane(Action::Infiltrate{target:target(TargetKind::Spy)})}
 fn capture_frame()->HostSnapshot{let t=target(TargetKind::Capture);frame(infantry(Kind::Engineer),None,Action::Capture{target:t},vec![t])}
 fn spy_frame()->HostSnapshot{let t=target(TargetKind::Spy);frame(infantry(Kind::Spy),None,Action::Infiltrate{target:t},vec![t])}
 fn repair_frame()->HostSnapshot{
@@ -81,29 +90,69 @@ fn revive(r:&mut Runtime,f:&mut HostSnapshot)->Runtime{
     let mut f=capture_frame();let mut r=rt();let mut s=Sink::default();
     assert_eq!(r.advance(&f,&mut s),Report::Submitted);
     actor_away(&mut f);tick(&mut f,120);let mut n=revive(&mut r,&mut f);
-    assert!(n.specialist_observation_due());assert_eq!(n.specialist_blocked(),[20]);
+    // Cross-session/grant restore: the old capture is detached, not active.
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    let cap_scope=capture_lane();
+    assert!(matches!(cap_scope,CommandScope::Deployment(v) if v<0));
+    assert!(!n.active_pending(cap_scope));
+    assert!(n.detached_pending(cap_scope));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
+    assert!(!n.specialist_observation_due());
+    assert!(n.specialist_blocked().is_empty());
     let mut t=target(TargetKind::Capture);t.owner=1;t.own=Some(fresh(id(91)));
     f.own_handles.push(91);f.own_types.push((t.own.unwrap(),t.ty));
     let mut wrong=t;wrong.at=p(10,10);sf(&mut f).targets=vec![wrong];
     assert_ne!(n.advance(&f,&mut s),Report::Observed);
-    tick(&mut f,1);sf(&mut f).targets=vec![t];assert_eq!(n.advance(&f,&mut s),Report::Observed);
-    assert!(n.specialist_blocked().is_empty());assert_eq!(s.orders.len(),1);
+    assert!(n.detached_pending(cap_scope));
+    tick(&mut f,1);sf(&mut f).targets=vec![t];assert_ne!(n.advance(&f,&mut s),Report::Observed);
+    assert!(n.specialist_blocked().is_empty());assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);assert_eq!(s.orders.len(),1);
 }
 #[test]fn restored_repair_requires_retained_exact_mission_and_current_full_health(){
     let mut f=repair_frame();let mut r=rt();let mut s=Sink::default();
     assert_eq!(r.advance(&f,&mut s),Report::Submitted);
     tick(&mut f,120);sf(&mut f).actors[0].intent=Intent::Capture;sf(&mut f).actors[0].target=91;
     r.advance(&f,&mut s);actor_away(&mut f);tick(&mut f,1);
-    let mut n=revive(&mut r,&mut f);sf(&mut f).targets[0].hp=399;
+    let mut n=revive(&mut r,&mut f);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    let rep_scope=repair_lane();
+    assert!(matches!(rep_scope,CommandScope::Deployment(v) if v<0));
+    assert!(!n.active_pending(rep_scope));
+    assert!(n.detached_pending(rep_scope));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
+    assert!(n.specialist_blocked().is_empty());
+    sf(&mut f).targets[0].hp=399;
     assert_ne!(n.advance(&f,&mut s),Report::Observed);
     tick(&mut f,1);sf(&mut f).targets[0].hp=400;
-    assert_eq!(n.advance(&f,&mut s),Report::Observed);assert_eq!(s.orders.len(),1);
+    assert_ne!(n.advance(&f,&mut s),Report::Observed);
+    assert!(n.specialist_blocked().is_empty());
+    assert_eq!(n.detached_len(),1);
+    assert!(n.detached_pending(rep_scope));
+    assert_eq!(n.committed(),0);assert_eq!(s.orders.len(),1);
 }
 #[test]fn restored_repair_without_mission_does_not_credit_healed_building(){
     let mut f=repair_frame();let mut r=rt();let mut s=Sink::default();
     assert_eq!(r.advance(&f,&mut s),Report::Submitted);actor_away(&mut f);tick(&mut f,120);
-    let mut n=revive(&mut r,&mut f);sf(&mut f).targets[0].hp=400;
-    assert_ne!(n.advance(&f,&mut s),Report::Observed);assert_eq!(n.specialist_blocked(),[20]);
+    let mut n=revive(&mut r,&mut f);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    let rep_scope=repair_lane();
+    assert!(matches!(rep_scope,CommandScope::Deployment(v) if v<0));
+    assert!(!n.active_pending(rep_scope));
+    assert!(n.detached_pending(rep_scope));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
+    sf(&mut f).targets[0].hp=400;
+    assert_ne!(n.advance(&f,&mut s),Report::Observed);
+    assert!(n.specialist_blocked().is_empty());
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert_eq!(s.orders.len(),1);
+    assert!(n.detached_pending(rep_scope));
 }
 #[test]fn suspended_spy_accepts_only_exact_bounded_native_event_then_absence(){
     let mut f=spy_frame();let mut r=rt();let mut s=Sink::default();
@@ -112,8 +161,19 @@ fn revive(r:&mut Runtime,f:&mut HostSnapshot)->Runtime{
     assert!(!state.spy_event(0,91,20));assert!(!state.spy_event(1202,91,20));
     assert!(state.spy_event(2,91,20));
     tick(&mut f,120);rehome(&mut f);let mut n=Runtime::new(f.now,2,2);n.restore_production(state);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    let spy_scope=spy_lane();
+    assert!(matches!(spy_scope,CommandScope::Deployment(v) if v<0));
+    assert!(!n.active_pending(spy_scope));
+    assert!(n.detached_pending(spy_scope));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
     assert_ne!(n.advance(&f,&mut s),Report::Observed);tick(&mut f,1);actor_away(&mut f);
-    assert_eq!(n.advance(&f,&mut s),Report::Observed);assert_eq!(s.orders.len(),1);
+    assert_ne!(n.advance(&f,&mut s),Report::Observed);assert_eq!(s.orders.len(),1);
+    assert_eq!(n.detached_len(),1);
+    assert!(n.detached_pending(spy_scope));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
 }
 #[test]fn suspended_board_requires_exact_event_manifest_and_fresh_anchor(){
     let mut f=board_frame();let mut r=rt();let mut s=Sink::default();
@@ -122,39 +182,63 @@ fn revive(r:&mut Runtime,f:&mut HostSnapshot)->Runtime{
     assert!(state.transport_event(ev(2,Transfer::Entered)));
     tick(&mut f,120);boarded(&mut f);rehome(&mut f);
     let mut n=Runtime::new(f.now,2,2);n.restore_production(state);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(!n.active_pending(CommandScope::SpecialistTransport));
+    assert!(n.detached_pending(CommandScope::SpecialistTransport));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
     sf(&mut f).carriers[0].passenger=Some(who(22));assert_ne!(n.advance(&f,&mut s),Report::Observed);
     tick(&mut f,1);sf(&mut f).carriers[0].passenger=Some(who(20));
-    assert_eq!(n.advance(&f,&mut s),Report::Observed);
-    let trip=n.specialist_trip().unwrap();assert_eq!(trip.carrier.id,fresh(id(21)));
-    assert_eq!(trip.anchor.id,fresh(id(8)));assert_eq!(trip.passenger,who(20));
-    assert_eq!(n.mobility_ferry_goals(),[(fresh(id(21)),trip.anchor)]);assert_eq!(s.orders.len(),1);
+    assert_ne!(n.advance(&f,&mut s),Report::Observed);
+    assert!(n.specialist_trip().is_none());assert!(n.mobility_ferry_goals().is_empty());
+    assert_eq!(n.detached_len(),1);
+    assert!(n.detached_pending(CommandScope::SpecialistTransport));
+    assert_eq!(s.orders.len(),1);
 }
 #[test]fn loaded_trip_renews_current_carrier_and_anchor_without_credit_or_old_order(){
     let mut f=board_frame();let mut r=rt();let mut s=Sink::default();complete_board(&mut f,&mut r,&mut s);
     tick(&mut f,120);let mut n=revive(&mut r,&mut f);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(n.detached_history_len()>=1);
+    assert!(!n.active_pending(CommandScope::SpecialistTransport));
+    assert!(n.specialist_trip().is_none());
+    assert!(n.specialist_blocked().is_empty());
     sf(&mut f).carriers[0].passenger=None;
     assert_ne!(n.advance(&f,&mut s),Report::Observed);assert!(n.specialist_trip().is_none());
-    assert_eq!(n.specialist_blocked(),[20,21]);
+    assert!(n.specialist_blocked().is_empty());
     tick(&mut f,1);sf(&mut f).carriers[0].passenger=Some(who(20));
     let a=f.assets.iter_mut().find(|a|a.id.native==8).unwrap();a.ready=false;
     n.advance(&f,&mut s);assert!(n.specialist_trip().is_none());
     tick(&mut f,1);f.assets.iter_mut().find(|a|a.id.native==8).unwrap().ready=true;
     assert_ne!(n.advance(&f,&mut s),Report::Observed);
-    let trip=n.specialist_trip().unwrap();assert_eq!(trip.carrier.id,fresh(id(21)));assert_eq!(trip.anchor.id,fresh(id(8)));
+    assert!(n.specialist_trip().is_none());assert!(n.mobility_ferry_goals().is_empty());
     assert_eq!(s.orders.len(),1);assert!(n.specialist_blocked().is_empty());
+    assert_eq!(n.detached_len(),1);assert_eq!(n.committed(),0);
 }
 #[test]fn suspended_unload_needs_exit_and_current_returned_passenger(){
     let mut f=board_frame();let mut r=rt();let mut s=Sink::default();complete_board(&mut f,&mut r,&mut s);
     unload_frame(&mut f);assert_eq!(r.advance(&f,&mut s),Report::Submitted);
     let mut state=r.suspend_production();assert!(state.transport_event(ev(f.now+1,Transfer::Exited)));
     tick(&mut f,120);rehome(&mut f);let mut n=Runtime::new(f.now,2,2);n.restore_production(state);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(!n.active_pending(CommandScope::SpecialistTransport));
+    assert!(n.detached_pending(CommandScope::SpecialistTransport));
+    assert_eq!(n.detached_attempt_state(id(21)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
+    assert!(n.specialist_trip().is_none());assert!(n.specialist_blocked().is_empty());
     sf(&mut f).carriers[0].count=0;sf(&mut f).carriers[0].passenger=None;
     assert_ne!(n.advance(&f,&mut s),Report::Observed);
     tick(&mut f,1);
     let mut a=infantry(Kind::Infantry);a.at=p(23,10);a.who.id=fresh(a.who.id);
     f.own_handles.push(20);f.own_types.push((a.who.id,a.who.ty));f.auth.allowed.insert((a.who.id,Domain::Forces));
-    sf(&mut f).actors.push(a);assert_eq!(n.advance(&f,&mut s),Report::Observed);
+    sf(&mut f).actors.push(a);assert_ne!(n.advance(&f,&mut s),Report::Observed);
     assert!(n.specialist_blocked().is_empty());assert!(n.specialist_trip().is_none());assert_eq!(s.orders.len(),2);
+    assert_eq!(n.detached_len(),1);
+    assert!(n.detached_pending(CommandScope::SpecialistTransport));
+    assert_eq!(n.detached_attempt_state(id(21)),Some(AttemptState::Sent));
 }
 fn placement(defense:bool)->HostSnapshot{
     let mut f=board_frame();f.aux_production.specialists=None;
@@ -174,6 +258,12 @@ fn placement_case(defense:bool){
     let expected=if defense{Order::PlaceDefense(90,CellKey(99))}else{Order::Place(90,CellKey(99))};
     assert_eq!(s.orders.iter().map(|(_,o)|*o).collect::<Vec<_>>(),[expected]);
     restamp(&mut f,15);let mut n=revive(&mut r,&mut f);
+    let scope=if defense{CommandScope::Defense}else{CommandScope::Building};
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(!n.active_pending(scope));
+    assert!(n.detached_pending(scope));
+    assert!(n.detached_history_len()>=1);
     if defense{f.auxiliary.defense=Line::Empty;}else{f.line=Line::Empty;}
     n.advance(&f,&mut s);
     let role=Role::Building(if defense{Item::Defense}else{Item::Radar});
@@ -182,7 +272,10 @@ fn placement_case(defense:bool){
     restamp(&mut f,15);put(&mut f,94,CellKey(99),false,role);
     assert_ne!(n.advance(&f,&mut s),Report::Observed);
     restamp(&mut f,15);f.assets.iter_mut().find(|a|a.id.native==94).unwrap().ready=true;
-    assert_eq!(n.advance(&f,&mut s),Report::Observed);assert_eq!(s.orders.len(),1);
+    n.object_deployed(f.now, 94, None, true);
+    assert_ne!(n.advance(&f,&mut s),Report::Observed);assert_eq!(s.orders.len(),1);
+    assert_eq!(n.detached_len(),1);assert_eq!(n.committed(),0);
+    assert!(!n.active_pending(scope));assert!(n.detached_pending(scope));
 }
 #[test]fn detached_building_place_requires_new_ready_exact_site(){placement_case(false);}
 #[test]fn detached_defense_place_requires_new_ready_exact_site(){placement_case(true);}
@@ -195,14 +288,14 @@ use skylyn::{core::*,ra2::{CellKey,l0::{plan_policy::BuildPlanItem as Item,strat
 fn id(n:i64)->ActorId{ActorId{session:1,native:n,incarnation:n as u64}}
 fn p(x:u16,y:u16)->Post{Post{cell:CellKey(1+i64::from(x)+512*i64::from(y)),xy:(x,y)}}
 fn core(n:i64,x:u16,y:u16,role:Role)->Core{Core{id:id(n),ty:100+n,at:p(x,y),role}}
-fn fighter(n:i64,x:u16,y:u16,d:TargetDomain)->Fighter{Fighter{id:id(n),ty:100+n,at:p(x,y),domain:d,hp:1000,cost:900,idle:true,attacking:false}}
+fn fighter(n:i64,x:u16,y:u16,d:TargetDomain)->Fighter{Fighter{id:id(n),ty:100+n,at:p(x,y),domain:d,hp:1000,cost:900,strength:900,idle:true,attacking:false}}
 fn enemy(n:i64,x:u16,y:u16,d:TargetDomain,building:bool)->Contact{Contact{id:n,ty:200+n,at:p(x,y),hp:300,domain:d,building}}
 fn theater()->t::Frame{
     let donor=core(1,10,10,Role::Yard);let destination=core(2,50,10,Role::Yard);
     let threat=enemy(91,54,10,TargetDomain::Air,false);
     let fighters=vec![fighter(20,12,10,TargetDomain::Land),fighter(21,11,10,TargetDomain::Land),fighter(22,10,11,TargetDomain::Land)];
     let s=Support{actor:fighters[0],donor,destination,threat,post:p(16,10)};
-    t::Frame{at:1,contacts_complete:true,fighters_complete:true,contacts:vec![threat],cores:vec![donor,destination],fighters,support:vec![s],relief:None}
+    t::Frame{at:1,contacts_complete:true,fighters_complete:true,contacts:vec![threat],cores:vec![donor,destination],fighters,support:vec![s],relief:None,..Default::default()}
 }
 fn snap(t:t::Frame)->HostSnapshot{
     let mut assets=t.cores.iter().map(|c|Asset{id:c.id,ty:c.ty,role:c.role,cell:c.at.cell,ready:true,radar:false}).collect::<Vec<_>>();
@@ -210,7 +303,7 @@ fn snap(t:t::Frame)->HostSnapshot{
     assets.push(Asset{id:id(4),ty:104,role:Role::Truck,cell:p(8,10).cell,ready:true,radar:false});
     let actors=assets.iter().map(|a|(a.id,a.ty)).chain(t.fighters.iter().map(|a|(a.id,a.ty))).collect::<Vec<_>>();
     let auth=Authority{epoch:1,allowed:actors.iter().flat_map(|(id,_)|[(*id,Domain::Production),(*id,Domain::Forces),(*id,Domain::Abilities)]).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:t.at,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:t.at,revision:1,host_generation:Fact::Unknown},
         own_handles:actors.iter().map(|(a,_)|a.native).collect(),own_types:actors,own_pages:1,auxiliary:AuxiliaryLines::default(),
         native_land:None,defense:Default::default(),aux_production:Default::default(),autonomous:true,power:Some(100),now:t.at,
         auth,assets,offers:vec![],cash:0,line:Line::Empty,site:None,front:None,district:None};
@@ -271,6 +364,65 @@ fn hospital_frame()->HostSnapshot{
     let a=h::Approach{q,start:p(17,20)};f.aux_production.hospital.as_mut().unwrap().approach=Some(a);
     let mut r=Runtime::new(1,1,1);let mut s=Sink::default();assert_eq!(r.advance(&f,&mut s),Report::Submitted);
     let state=r.suspend_production();let mut n=Runtime::new(2,2,2);n.restore_production(state);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(n.detached_history_len()>=1);
+    assert!(n.specialist_blocked().is_empty());
     assert!(n.hospital_approach_interest().is_none());assert!(n.hospital_interest().is_none());
 }
+
+#[test]
+fn round11_approaching_apron_is_not_idle_arrival(){
+    let mut f=hospital_frame();
+    let q=f.aux_production.hospital.as_mut().unwrap().quote.take().unwrap();
+    let a=h::Approach{q,start:p(17,20)};
+    f.aux_production.hospital.as_mut().unwrap().approach=Some(a);
+    let mut r=Runtime::new(1,1,1);let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    retick(&mut f,2);
+    let h=f.aux_production.hospital.as_mut().unwrap();
+    h.approach=None;
+    h.observation=Some(h::Observation::Approaching{patient:q.patient,at:p(19,20)});
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_approach_interest().is_some());
+    retick(&mut f,3);
+    f.aux_production.hospital.as_mut().unwrap().observation=
+        Some(h::Observation::Approaching{patient:q.patient,at:q.from});
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_approach_interest().is_some());
+    retick(&mut f,4);
+    f.aux_production.hospital.as_mut().unwrap().observation=
+        Some(h::Observation::Approached{patient:q.patient,at:q.from});
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_approach_interest().is_none());
+    assert!(r.hospital_interest().is_none());
+    assert_eq!(s.0,[Order::HospitalApproach{a}]);
+}
+}
+
+
+#[test]
+fn round14_suspended_trip_preserves_passenger_loss_evidence() {
+    let mut f=board_frame();
+    let mut r=rt();
+    let mut sink=Sink::default();
+    complete_board(&mut f,&mut r,&mut sink);
+    let mut suspended=r.suspend_production();
+    tick(&mut f,2);
+    assert!(suspended.object_killed(f.now-1,20));
+    rehome(&mut f);
+    let mut n=Runtime::new(f.now,2,2);
+    n.restore_production(suspended);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(n.detached_history_len()>=1);
+    assert!(!n.active_pending(CommandScope::SpecialistTransport));
+    assert!(n.specialist_blocked().is_empty());
+    assert!(n.specialist_trip().is_none());
+    assert_ne!(n.advance(&f,&mut sink),Report::Observed);
+    assert!(n.specialist_trip().is_none());
+    assert!(n.specialist_blocked().is_empty());
+    assert!(n.mobility_ferry_goals().is_empty());
+    assert_eq!(sink.orders.len(),1);
+    assert_eq!(n.detached_len(),1);assert_eq!(n.committed(),0);
 }

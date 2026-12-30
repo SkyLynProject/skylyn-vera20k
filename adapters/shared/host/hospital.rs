@@ -13,16 +13,38 @@ fn ordinary(ty:i64)->bool{
         &&client::get(TypeRef(ty),Prop::Ammo)==Ok(-1)
         &&client::get(TypeRef(ty),Prop::Passengers)==Ok(0)
 }
+fn in_repair_state(repairing:Result<bool,Status>,bay:Result<Option<Techno>,Status>)->bool{
+    matches!(repairing,Ok(true))||matches!(bay,Ok(Some(_)))
+}
+fn in_repair(u:Techno)->bool{
+    in_repair_state(crate::adapter_facts::repairing(u),
+        crate::adapter_facts::repair_bay(u))
+}
+fn controlled_by_foreign_state(fact:Result<bool,Status>)->bool{matches!(fact,Ok(true))}
+fn foreign_controlled(u:Techno)->bool{
+    controlled_by_foreign_state(crate::adapter_facts::controlled_by_foreign(u))
+}
+fn risk_state(parasite:Result<bool,Status>,bunker:Result<Option<Techno>,Status>)->bool{
+    matches!(parasite,Ok(true))||matches!(bunker,Ok(Some(_)))
+}
+fn risk_blocked(u:Techno)->bool{
+    risk_state(crate::adapter_facts::has_parasite(u),
+        crate::adapter_facts::own_tank_bunker(u))
+}
 fn owned(me:House,id:Identity)->bool{
     let u=Techno(id.id.native);
     client::get(u,Prop::Owner)==Ok(me.0)&&client::get(u,Prop::Type)==Ok(id.ty)
-        &&client::get(u,Prop::Health).is_ok_and(|hp|hp>0)
+        &&client::get(u,Prop::Health).is_ok_and(|hp|hp>0)&&!risk_blocked(u)
+        &&!foreign_controlled(u)
 }
 fn facility(me:House,grant:Delegation,id:Identity)->Option<Post>{
     let u=Techno(id.id.native);
     if !ordinary(id.ty)||!owned(me,id)||client::get(u,Prop::OnMap)!=Ok(1)
         ||client::get(u,Prop::UnderConstruction)!=Ok(0)||client::get(u,Prop::PassengerCount)!=Ok(0)
-        ||client::get(u,Prop::Mission)!=Ok(Mission::Guard as i64)||!grant.allows_entity(Domain::Forces,grouped(u)){return None;}
+        ||client::get(u,Prop::Mission)!=Ok(Mission::Guard as i64)
+        ||(AUTONOMOUS&&client::get(u,Prop::ServiceLinkClear)!=Ok(1))
+        ||in_repair(u)
+        ||!grant.allows_entity(Domain::Forces,grouped(u)){return None;}
     Some(mobility::post(Cell(client::get(u,Prop::Cell).ok()?)))
 }
 fn patient(me:House,grant:Delegation,id:Identity)->Option<(Post,i64,i64)>{
@@ -32,7 +54,9 @@ fn patient(me:House,grant:Delegation,id:Identity)->Option<(Post,i64,i64)>{
         ||!grant.allows_entity(Domain::Forces,grouped(u))||client::get(u,Prop::Target)!=Ok(NO_HANDLE)
         ||client::get(u,Prop::Transport)!=Ok(NO_HANDLE)||client::get(u,Prop::PassengerCount)!=Ok(0)
         ||client::get(u,Prop::OnBridge)!=Ok(0)||client::get(u,Prop::Parasite)!=Ok(NO_HANDLE)
-        ||client::get(u,Prop::Deployed)!=Ok(0){return None;}
+        ||client::get(u,Prop::Deployed)!=Ok(0)
+        ||in_repair(u)
+        ||(AUTONOMOUS&&client::get(u,Prop::ServiceLinkClear)!=Ok(1)){return None;}
     let hp=client::get(u,Prop::Health).ok()?;let strength=client::get(TypeRef(id.ty),Prop::Strength).ok()?;
     if hp<=0||strength<=0||hp.saturating_mul(5)>strength.saturating_mul(3){return None;}
     Some((mobility::post(Cell(client::get(u,Prop::Cell).ok()?)),hp,strength))
@@ -58,7 +82,11 @@ fn observe(me:House,q:Quote,own:&[(ActorId,i64)])->Option<Observation>{
             let patient=own.iter().find(|(i,t)|i.native==u.0&&*t==q.patient.ty)?.0;
             let facility=own.iter().find(|(i,t)|i.native==b.0&&*t==q.facility.ty)?.0;
             Some(Observation::Returned{patient,ty:q.patient.ty,facility,facility_ty:q.facility.ty,
-                at:mobility::post(Cell(client::get(u,Prop::Cell).ok()?)),hp,strength:client::get(TypeRef(q.patient.ty),Prop::Strength).ok()?})
+                at:mobility::post(Cell(client::get(u,Prop::Cell).ok()?)),hp,strength:client::get(TypeRef(q.patient.ty),Prop::Strength).ok()?,
+                service_clear:client::get(u,Prop::ServiceLinkClear)==Ok(1)
+                    &&client::get(b,Prop::ServiceLinkClear)==Ok(1)
+                    &&client::get(u,Prop::Mission).is_ok_and(|v|v!=Mission::Enter as i64)
+                    &&client::get(u,Prop::Destination).is_ok_and(|v|v!=b.0)})
         }
         _=>None,
     }
@@ -87,6 +115,19 @@ pub(super) fn project(me:House,grant:Delegation,own:&[(ActorId,i64)],auth:&mut A
             &&let Some((at,_,_))=patient(me,grant,a.q.patient)
             &&at==a.q.from{
             f.observation=Some(Observation::Approached{patient:a.q.patient,at});
+        }else if own.contains(&(a.q.patient.id,a.q.patient.ty))
+            &&owned(me,a.q.patient) {
+            let u=Techno(a.q.patient.id.native);
+            if client::get(u,Prop::OnMap)==Ok(1)
+                &&client::get(u,Prop::Mission)==Ok(Mission::Move as i64)
+                &&client::get(u,Prop::Destination)==Ok(a.q.from.cell.0)
+                &&client::get(u,Prop::Transport)==Ok(NO_HANDLE)
+                &&let Ok(cell)=client::get(u,Prop::Cell) {
+                if cell!=NO_HANDLE{
+                    f.observation=Some(Observation::Approaching{
+                        patient:a.q.patient,at:mobility::post(Cell(cell))});
+                }
+            }
         }
         return Some(f);
     }
@@ -142,4 +183,31 @@ pub(super) fn admit_approach(me:House,grant:Delegation,a:Approach,f:Option<&Fram
         &&ledger.own(q.facility.id.native).is_some_and(|v|v.id==q.facility.id&&v.ty==q.facility.ty)
         &&facility(me,grant,q.facility)==Some(q.location)&&patient(me,grant,q.patient)==Some((a.start,q.hp,q.strength))
         &&t.is_some_and(|t|t.at==q.at&&clear_approach(a,t,MIN_BUDGET+20_000))
+}
+
+#[cfg(test)]
+mod h2_hospital_tests{
+    use super::*;
+    #[test]
+    fn foreign_controlled_state_is_positive_only_for_own_current_control(){
+        assert!(controlled_by_foreign_state(Ok(true)));
+        assert!(!controlled_by_foreign_state(Ok(false)));
+        assert!(!controlled_by_foreign_state(Err(Status::Unsupported)));
+        assert!(!controlled_by_foreign_state(Err(Status::Gone)));
+        assert!(!controlled_by_foreign_state(Err(Status::Refused)));
+    }
+    #[test]
+    fn repair_service_is_not_preempted_by_hospital(){
+        assert!(in_repair_state(Ok(true),Ok(None)));
+        assert!(in_repair_state(Ok(false),Ok(Some(Techno(3)))));
+        assert!(!in_repair_state(Ok(false),Ok(None)));
+        assert!(!in_repair_state(Err(Status::Unsupported),Err(Status::Gone)));
+    }
+    #[test]
+    fn parasite_and_tank_bunker_risk_evidence_is_positive_only(){
+        assert!(risk_state(Ok(true),Ok(None)));
+        assert!(risk_state(Ok(false),Ok(Some(Techno(3)))));
+        assert!(!risk_state(Ok(false),Ok(None)));
+        assert!(!risk_state(Err(Status::Unsupported),Err(Status::Gone)));
+    }
 }

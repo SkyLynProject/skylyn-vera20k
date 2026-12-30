@@ -20,14 +20,14 @@ fn frame()->HostSnapshot{
     let own_types:Vec<_>=assets.iter().map(|a|(a.id,a.ty)).chain([(u.id,u.ty)]).collect();
     let auth=Authority{epoch:1,allowed:own_types.iter().flat_map(|(id,_)|[(*id,Domain::Production),(*id,Domain::Forces)]).collect()};
     let actor=Actor{id:u.id,ty:u.ty,at:post(7,10),hp:1000,mission:Intent::Guard,target:0,destination:0,
-        moving:false,deployed:false,controllable:true,pose_capable:true,deploy_target:Some(victim()),quiet:false};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+        moving:false,deployed:false,controllable:true,pose_capable:true,deploy_target:Some(victim()),quiet:false,elite:false,irreplaceable:false};
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles:own_types.iter().map(|(a,_)|a.native).collect(),own_types,own_pages:1,now:1,
         auth,assets,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:Some(Front{units:vec![u],points:vec![],bases:vec![(1,10)],
             contacts:vec![victim().contact],complete:true,scout_seen:vec![]})};
-    f.aux_production.ground_ops=Some(g::Frame{at:1,scene:true,actors:vec![actor],danger:vec![]});f
+    f.aux_production.ground_ops=Some(g::Frame{at:1,scene:true,actors:vec![actor],danger:vec![],..Default::default()});f
 }
 fn row(f:&mut HostSnapshot)->&mut Actor{&mut f.aux_production.ground_ops.as_mut().unwrap().actors[0]}
 fn unit(f:&mut HostSnapshot)->&mut Unit{&mut f.front.as_mut().unwrap().units[0]}
@@ -79,10 +79,32 @@ fn m14_pose_survives_rearm_without_transferring_old_task(){
     f.auth=Authority{epoch:2,allowed:f.own_types.iter().flat_map(|(a,_)|[(*a,Domain::Forces),(*a,Domain::Production)]).collect()};
     let a=row(&mut f).id;row(&mut f).id=fresh(a);let a=unit(&mut f).id;unit(&mut f).id=fresh(a);
     let mut n=Runtime::new(f.now,2,2);n.restore_production(saved);
-    assert_ne!(n.advance(&f,&mut s),Report::Observed);
-    assert_eq!(n.pose_interests().len(),1);assert_eq!(s.0.len(),1);
+    // The old session/grant pose is detached: no current pending/budget or
+    // old pose interest is restored, and old actor id is only in the archive.
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.committed(),0);
+    assert!(!n.active_pending(CommandScope::InfantryPose(20)));
+    assert!(n.detached_pending(CommandScope::InfantryPose(20)));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert!(n.detached_history_len()>=1);
+    assert!(n.pose_interests().is_empty());
+    // A fresh authorized pose in the new session is not blocked by the old
+    // detached pending attempt (it receives a distinct current task/attempt).
+    let report=n.advance(&f,&mut s);
+    assert_eq!(report,Report::Submitted);
+    assert_eq!(n.pose_interests().len(),1);
+    assert_eq!(s.0.len(),2);
+    assert_eq!(n.detached_len(),1);
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
     tick(&mut f,30);resting(&mut f,true);row(&mut f).mission=Intent::Guard;
-    assert_eq!(n.advance(&f,&mut s),Report::Observed);assert!(n.pose_interests().is_empty());assert_eq!(s.0.len(),1);
+    n.advance(&f,&mut s);
+    // Even if the new current pose completes, the old detached attempt stays
+    // isolated and unobserved; it can never be settled by current frames.
+    assert_eq!(n.detached_len(),1);
+    assert!(n.detached_pending(CommandScope::InfantryPose(20)));
+    assert_eq!(n.detached_attempt_state(id(20)),Some(AttemptState::Sent));
+    assert_eq!(n.committed(),0);
+    assert_eq!(s.0.len(),2);
 }
 
 #[test]
@@ -144,7 +166,7 @@ fn m14_guard_recovers_confirmed_lost_target_without_claiming_kill(){
     let mut f=frame();row(&mut f).pose_capable=false;
     let ring=Ring{minimum:0,maximum:6*256,volley:50000,rate90:50000};
     unit(&mut f).tactical=Some(Slice{observed_at:1,origin:post(7,10).cell,single_weapon:true,hazards_complete:true,
-        pairs:vec![Pair{victim:victim(),hp:200,answer:Some(ring),incoming:Incoming::None,shooting_me:false}],
+        pairs:vec![Pair{engaged_by_target:false,victim:victim(),hp:200,answer:Some(ring),incoming:Incoming::None,shooting_me:false}],
         extra_threats:vec![],posts:vec![]});
     let mut r=Runtime::new(1,1,1);let mut s=Sink::default();
     assert_eq!(r.advance(&f,&mut s),Report::Submitted);assert!(matches!(s.0[0],Order::Engage{..}));
@@ -167,4 +189,60 @@ fn m14_guard_does_not_claim_foreign_attack_or_unconfirmed_native_sleep_as_comple
     row(&mut f).quiet=true;f.front.as_mut().unwrap().contacts.clear();
     unit(&mut f).native=Some(NativeIntent{mission:Mission::Attack,target:90,can_fire:Some(false),..idle()});unit(&mut f).idle=false;
     let mut r=Runtime::new(1,1,1);let mut s=Sink::default();r.advance(&f,&mut s);assert!(s.0.is_empty());
+}
+
+fn ballistic_plan() -> g::BallisticPlan {
+    g::BallisticPlan{actor:id(20),ty:70,at:post(7,10),covered:true,unknown:false,
+        partial:false,guided:false,timing_unknown:false,timely:None,deadline:None,
+        deployed:false,move_to:Some(post(5,10))}
+}
+fn visible_shell(impact:(u16,u16)) -> g::ProjectileThreat {
+    g::ProjectileThreat{id:501,current:(12,10),impact:Some(impact),homing:Some(false),
+        spread:Some(0),frames:Some(20),damage:Some(100)}
+}
+#[test]
+fn w10_projectile_plan_submits_evade_and_releases_task_after_observed_arrival(){
+    let mut f=frame();row(&mut f).pose_capable=false;row(&mut f).deploy_target=None;
+    // An ordinary visible contact alone is not ballistic evidence.
+    let mut r=Runtime::new(1,1,1);let mut s=Sink::default();
+    r.advance(&f,&mut s);assert!(s.0.is_empty(),"ordinary contacts never create a shell dodge");
+    let frame=f.aux_production.ground_ops.as_mut().unwrap();
+    frame.ballistics_complete=true;frame.projectiles=vec![visible_shell((7,10))];
+    frame.ballistic=vec![ballistic_plan()];
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0,[Order::EvadeGround{ty:70,at:post(7,10).cell,source:g::projectile_source(),post:post(5,10)}]);
+    tick(&mut f,30);row(&mut f).at=post(5,10);
+    let g=f.aux_production.ground_ops.as_mut().unwrap();
+    g.ballistic.clear();g.projectiles.clear();
+    unit(&mut f).cell=post(5,10).cell;unit(&mut f).xy=(5,10);
+    r.advance(&f,&mut s);
+    assert_eq!(s.0.len(),1,"arrival is observed and no second evade is issued");
+    // With the actor free again the normal pose pass may resume its goal.
+    f.aux_production.ground_ops.as_mut().unwrap().actors[0].pose_capable=true;
+    f.aux_production.ground_ops.as_mut().unwrap().actors[0].deploy_target=Some(victim());
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert!(matches!(s.0.get(1),Some(Order::InfantryPose{q}) if q.actor==id(20)));
+}
+#[test]
+fn w10_unknown_or_late_plan_never_becomes_a_ground_evade_and_blocks_pose(){
+    for mode in 0..5{
+        let mut f=frame();let mut p=ballistic_plan();
+        match mode{0=>p.unknown=true,1=>{p.covered=false;p.move_to=None;},2=>{p.timely=Some(false);},
+            3=>{p.deployed=true;row(&mut f).deployed=true;unit(&mut f).interruptible=false;unit(&mut f).idle=false;},
+            _=>{p.partial=true;}}
+        let g=f.aux_production.ground_ops.as_mut().unwrap();
+        g.ballistics_complete=true;g.projectiles=vec![visible_shell((7,10))];g.ballistic=vec![p];
+        let mut r=Runtime::new(1,1,1);let mut s=Sink::default();r.advance(&f,&mut s);
+        assert!(s.0.iter().all(|o|!matches!(o,Order::EvadeGround{..})),"mode {mode}");
+    }
+}
+
+#[test]
+fn w09_actor_recovery_thresholds_use_rank_and_irreplaceable_facts(){
+    let mut f=frame();
+    let mut a=*row(&mut f);
+    assert_eq!(a.recovery_thresholds(),(300,600));
+    a.elite=true;assert_eq!(a.recovery_thresholds(),(550,700));
+    a.elite=false;a.irreplaceable=true;assert_eq!(a.recovery_thresholds(),(750,850));
+    a.elite=true;assert_eq!(a.recovery_thresholds(),(750,850));
 }

@@ -16,7 +16,7 @@ fn row(p:Post,zone:Prop,pass:Prop,z:i64)->Option<OreRow>{
     if client::budget_left()<FLOOR||!visible(p)
         ||client::get(c,zone)!=Ok(z)||client::get(c,pass)!=Ok(1)
         ||client::get(c,Prop::BridgeDeck)!=Ok(0)||client::get(c,Prop::Obstructed)!=Ok(0){return None;}
-    let amount=client::get(c,Prop::Ore).ok()?;
+    let amount=client::get(c,mineral_prop()).ok()?;
     (amount>=0).then_some(OreRow{at:p,amount})
 }
 fn panel(me:House,assets:&[Asset],probe:&OreProbe,now:u64)->Option<OrePanel>{
@@ -57,7 +57,7 @@ fn panel(me:House,assets:&[Asset],probe:&OreProbe,now:u64)->Option<OrePanel>{
         }).collect::<Option<Vec<_>>>()?
     }else{
         let scan=pages::<128>(Find::cells().near(Cell(bay.cell.0),24*256).seen_by(me)
-            .where_prop(Prop::Ore,Op::Gt,0),1);
+            .where_prop(mineral_prop(),Op::Gt,0),1);
         if scan.incomplete.is_some_and(|v|v!=Incomplete::PageLimit){return None;}
         let mut points=scan.handles.into_iter().map(|raw|mobility::post(Cell(raw))).collect::<Vec<_>>();
         points.sort_by_key(|&p|(m::distance(p,base),p.cell.0));points.dedup_by_key(|p|p.cell);

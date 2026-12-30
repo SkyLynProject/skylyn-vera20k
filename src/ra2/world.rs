@@ -8,6 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Opaque RA2 cell reference. Its raw encoding is confined to the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellKey(pub i64);
+impl CellKey {
+    /// Native SDK cell encoding (`KIND_CELL | x<<16 | y`), matching
+    /// `vera20k_sdk::Cell::at` and the host adapter boundary. Callers inside
+    /// the core use this only as an opaque value; host code decodes it.
+    pub const fn at(x:u16,y:u16)->Self{Self((2i64<<48)|((x as i64)<<16)|(y as i64))}
+    pub const fn x(self)->u16{(self.0>>16) as u16}
+    pub const fn y(self)->u16{self.0 as u16}
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
     Native,

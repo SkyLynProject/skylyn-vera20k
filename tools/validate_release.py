@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Run reproducible C87 validation stages; no unavailable stage can pass.
-Default verifies archive/boundary and runs core + prepared native Rust tests.
+"""Run reproducible validation stages; no unavailable stage can pass.
+Default runs the native overlay check, Python tests and core + prepared native Rust tests.
+Legacy extraction checks were archived when the legacy/ snapshot was removed.
 Optional SDK build is deliberately separate from the native smoke.
 """
 from __future__ import annotations
@@ -30,7 +31,6 @@ def main() -> int:
         except OSError as e:
             print(e,file=sys.stderr)
             results[name]="BLOCKED"
-    run("legacy_sha_and_boundary",[sys.executable,str(ROOT/"tools/verify_extraction.py"),"--original-zip",str(a.engine_zip.resolve())])
     run("native_overlay_check",[sys.executable,str(ROOT/"tools/prepare_native_smoke.py"),"--engine-zip",str(a.engine_zip.resolve()),"--check"])
     run("python_adversarial_tests",[sys.executable,"-B",str(ROOT/"tools/test_native_smoke.py")])
     if a.static_only:
@@ -61,7 +61,7 @@ def main() -> int:
     print("\n"+json.dumps(payload,ensure_ascii=False,indent=2))
     if a.report:
         with a.report.open("x",encoding="utf-8") as f: json.dump(payload,f,ensure_ascii=False,indent=2)
-    required=["legacy_sha_and_boundary","native_overlay_check","python_adversarial_tests"]
+    required=["native_overlay_check","python_adversarial_tests"]
     if not a.static_only: required+=["core_rust","native_rust"]+(["wasm_guest"] if a.wasm else [])
     if any(results[n]!="PASS" for n in required): return 1
     print("PASS STATIC ONLY" if a.static_only else "PASS REQUESTED COMPILE GATES; GAMEPLAY STILL NOT RUN")

@@ -88,3 +88,116 @@ pub fn best_patch(
         .map(|patch| patch.cell)
 }
 
+
+#[cfg(test)]
+mod ap022_round05_tests {
+    use super::*;
+    #[test]
+    fn native_stock_and_haul_drive_capacity_with_bay_cap() {
+        assert_eq!(targets(0, 30, 2).harvesters, 0);
+        assert_eq!(targets(110, 4, 2).harvesters, 2);
+        assert_eq!(targets(110, 24, 2).harvesters, 3);
+        assert_eq!(targets(110, 30, 2).harvesters, 3);
+        assert_eq!(targets(550, 30, 1).harvesters, HARVESTERS_PER_BAY);
+    }
+}
+
+/// Current-sight observation supplied by the StandardPlayer adapter.
+/// A zero is a successfully observed non-mineral tile; no row means unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OreObservation {
+    pub xy: (u16, u16),
+    pub units: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sighting { units: u16, at: u64 }
+
+/// AP022 last-seen ore memory, bounded for the WASM callback budget.
+/// This is a planning hint, never a current stock, reachability or order proof.
+#[derive(Default)]
+pub struct OreMemory {
+    cells: BTreeMap<(u16,u16), Sighting>,
+    last: Option<u64>,
+}
+impl OreMemory {
+    const LIMIT: usize = 4096;
+    const TERM: u64 = 1800;
+
+    pub fn observe(&mut self, now: u64, rows: &[OreObservation]) {
+        if self.last.is_some_and(|t| now <= t) { return; }
+        self.last = Some(now);
+        self.cells.retain(|_, v| now.saturating_sub(v.at) < Self::TERM);
+        // A contradictory duplicate is not an observation; never pick one
+        // based on the adapter's iteration order.
+        let mut batch = BTreeMap::<(u16,u16), Option<u16>>::new();
+        for row in rows.iter().take(512) {
+            if row.units > 256 { continue; }
+            batch.entry(row.xy).and_modify(|v| {
+                if *v != Some(row.units) { *v = None; }
+            }).or_insert(Some(row.units));
+        }
+        for (xy, units) in batch {
+            match units {
+                Some(0) => { self.cells.remove(&xy); }
+                Some(units) => { self.cells.insert(xy, Sighting { units, at: now }); }
+                None => {}
+            }
+        }
+        if self.cells.len() > Self::LIMIT {
+            let mut age: Vec<_> = self.cells.iter().map(|(&xy,v)| (v.at,xy)).collect();
+            age.sort_unstable();
+            for (_,xy) in age.into_iter().take(self.cells.len()-Self::LIMIT) {
+                self.cells.remove(&xy);
+            }
+        }
+    }
+
+    /// Stable local candidates; the adapter must re-read all chosen cells.
+    pub fn nearby(&self, now: u64, centre: (u16,u16), radius: i32, limit: usize)
+        -> Vec<(u16,u16)>
+    {
+        let mut rows: Vec<_> = self.cells.iter()
+            .filter(|(xy,v)| now >= v.at && now-v.at < Self::TERM
+                && cell_distance(centre, **xy) <= radius)
+            .map(|(&xy,v)| (cell_distance(centre,xy),std::cmp::Reverse(v.units),xy))
+            .collect();
+        rows.sort_unstable();
+        rows.into_iter().take(limit).map(|(_,_,xy)|xy).collect()
+    }
+
+    /// Rotate through remembered cells even if they remain hidden.
+    pub fn refresh(&self, now: u64, limit: usize) -> Vec<(u16,u16)> {
+        let rows: Vec<_> = self.cells.iter().filter(|(_,v)| now>=v.at && now-v.at<Self::TERM)
+            .map(|(&xy,_)|xy).collect();
+        if rows.is_empty() || limit==0 { return vec![]; }
+        let start = ((now/15) % rows.len() as u64) as usize;
+        rows.iter().cycle().skip(start).take(limit.min(rows.len())).copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod round06_memory_tests {
+    use super::*;
+    fn row(x:u16,units:u16)->OreObservation { OreObservation{xy:(x,1),units} }
+    #[test]
+    fn missing_is_unknown_zero_is_observed_and_conflicts_are_ignored() {
+        let mut m=OreMemory::default();
+        m.observe(1,&[row(1,6),row(2,8)]);
+        m.observe(16,&[]);
+        assert_eq!(m.nearby(16,(1,1),24,8),vec![(1,1),(2,1)]);
+        m.observe(31,&[row(1,0),row(2,0),row(2,9)]);
+        assert_eq!(m.nearby(31,(1,1),24,8),vec![(2,1)]);
+        m.observe(20,&[row(2,0)]);
+        assert_eq!(m.nearby(32,(1,1),24,8),vec![(2,1)]);
+        assert!(m.nearby(1801,(1,1),24,8).is_empty());
+    }
+    #[test]
+    fn refresh_and_local_queries_are_bounded() {
+        let mut m=OreMemory::default();
+        m.observe(1,&(0..100).map(|x|row(x,1)).collect::<Vec<_>>());
+        assert_eq!(m.refresh(15,8).len(),8);
+        assert_ne!(m.refresh(15,8),m.refresh(30,8));
+        assert_eq!(m.nearby(15,(0,1),3,8).len(),4);
+    }
+}

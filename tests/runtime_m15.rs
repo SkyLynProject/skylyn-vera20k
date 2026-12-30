@@ -26,7 +26,7 @@ fn snap(n:usize,contacts:&[Sight])->HostSnapshot{
         .into_iter().enumerate().map(|(i,role)|Asset{id:id(i as i64+1),ty:i as i64+100,role,cell:p(1,10).cell,ready:true,radar:false}).collect();
     let mut units=vec![actor(20,2,10),actor(21,3,10)];
     for i in 0..n{units.push(actor(22+i as i64,30+i as u16/3,8+i as u16%3));}
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},own_handles:vec![],
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},own_handles:vec![],
         own_pages:1,own_types:vec![],auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth:Authority{epoch:1,allowed:Default::default()},
         assets,offers:vec![],cash:0,line:Line::Empty,site:None,district:None,
@@ -39,13 +39,13 @@ fn update(f:&mut HostSnapshot,now:Tick,contacts:&[Sight]){
     front.contacts=contacts.iter().copied().filter(|s|s.contact.domain==TargetDomain::Land).map(land).collect();
     front.scout_seen.clear();
     for u in &mut front.units{
-        let pairs=front.contacts.iter().copied().map(|c|Pair{victim:Victim{contact:c,ty:c.ty},hp:c.hp,
+        let pairs=front.contacts.iter().copied().map(|c|Pair{engaged_by_target:false,victim:Victim{contact:c,ty:c.ty},hp:c.hp,
             answer:Some(Ring{minimum:0,maximum:4*256,volley:50_000,rate90:50_000}),incoming:Incoming::None,shooting_me:false}).collect();
         u.tactical=Some(Slice{observed_at:now,origin:u.cell,single_weapon:true,hazards_complete:true,pairs,extra_threats:vec![],
             posts:vec![p(u.xy.0+4,u.xy.1),p(u.xy.0.saturating_sub(4),u.xy.1)]});
     }
     let fighters=front.units.iter().map(|u|Fighter{id:u.id,ty:u.ty,at:Post{cell:u.cell,xy:u.xy},domain:TargetDomain::Land,
-        hp:u.hp,cost:600,idle:u.idle,attacking:false}).collect();
+        hp:u.hp,cost:600,strength:600,idle:u.idle,attacking:false}).collect();
     let cores=f.assets.iter().filter(|a|matches!(a.role,Role::Yard|Role::Building(Item::Refinery|Item::Weapons)))
         .map(|a|Core{id:a.id,ty:a.ty,at:Post{cell:a.cell,xy:if a.id.native==9{(1,60)}else{(1,10)}},role:a.role}).collect();
     f.aux_production.theater=Some(theater::Frame{at:now,contacts_complete:true,fighters_complete:true,

@@ -13,7 +13,7 @@ fn contact(n:i64,x:u16,y:u16,building:bool)->Contact{
     Contact{target:n,ty:900+n,hp:200,cell:cell(x,y),xy:(x,y),building}
 }
 fn victim(c:Contact)->Victim{Victim{contact:c,ty:c.ty}}
-fn pair(c:Contact,range:i32)->Pair{Pair{victim:victim(c),hp:c.hp,answer:Some(ring(range)),
+fn pair(c:Contact,range:i32)->Pair{Pair{engaged_by_target:false,victim:victim(c),hp:c.hp,answer:Some(ring(range)),
     incoming:Incoming::None,shooting_me:false}}
 fn idle()->NativeIntent{NativeIntent{mission:Mission::Idle,target:0,destination:0,
     weapon_ready:Some(true),target_in_range:None,can_fire:None}}
@@ -32,7 +32,7 @@ fn frame(units:Vec<Unit>,contacts:Vec<Contact>,bases:Vec<(u16,u16)>)->HostSnapsh
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(units.iter().map(|u|(u.id,u.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(units.iter().map(|u|(u.id,Domain::Forces))).collect()};
-    HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,
         defense:Default::default(),aux_production:Default::default(),autonomous:true,
         power:Some(100),now:1,auth,assets,offers:vec![],cash:0,line:Line::Empty,site:None,district:None,
@@ -250,4 +250,138 @@ fn remote_roster_is_not_a_physical_home_reserve(){
     let f=frame(units,vec![c],vec![(1,10)]);let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
     r.advance(&f,&mut o);
     assert!(r.combat_objectives().is_empty());assert!(o.0.is_empty());
+}
+
+
+fn round17_assembling_fixture()->(HostSnapshot,Runtime,Orders){
+    let c=contact(90,200,10,true);
+    let mut units=vec![unit(20,2,10,&[c],5,vec![]),
+        unit(21,3,10,&[c],5,vec![])];
+    for i in 0..10u16{
+        units.push(unit(22+i64::from(i),20+i*12,10,&[c],5,vec![]));
+    }
+    let f=frame(units,vec![c],vec![(1,10)]);
+    let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+    r.advance(&f,&mut o);
+    assert_eq!(r.combat_cohorts().len(),1);
+    assert!(r.combat_cohorts()[0].assembling);
+    assert_eq!(r.combat_cohorts()[0].members.len(),10);
+    (f,r,o)
+}
+fn round17_remove(f:&mut HostSnapshot,raw:i64){
+    f.front.as_mut().unwrap().units.retain(|u|u.id.native!=raw);
+    f.own_handles.retain(|&n|n!=raw);
+    f.own_types.retain(|(a,_)|a.native!=raw);
+    f.auth.allowed.remove(&(id(raw),Domain::Forces));
+}
+fn round17_add(f:&mut HostSnapshot,raw:i64,x:u16,y:u16){
+    let c=f.front.as_ref().unwrap().contacts[0];
+    let mut u=unit(raw,x,y,&[c],5,vec![]);
+    u.tactical.as_mut().unwrap().observed_at=f.now;
+    f.own_handles.push(raw);f.own_types.push((u.id,u.ty));
+    f.auth.allowed.insert((u.id,Domain::Forces));
+    f.front.as_mut().unwrap().units.push(u);
+}
+
+#[test]
+fn round17_confirmed_loss_refills_same_muster_without_restarting_deadline(){
+    let (mut f,mut r,mut o)=round17_assembling_fixture();
+    let old=r.combat_cohorts()[0].clone();
+    assert!(!r.object_killed(old.started,22));
+    assert!(!r.object_killed(2,999));
+    assert!(r.object_killed(2,22));
+    // The event is not sufficient while the exact actor is still in census.
+    advance(&mut f,15);
+    round17_add(&mut f,50,old.anchor.0,old.anchor.1);
+    r.advance(&f,&mut o);
+    assert_eq!(r.combat_cohorts()[0],old);
+    advance(&mut f,15);
+    round17_remove(&mut f,22);
+    r.advance(&f,&mut o);
+    let next=&r.combat_cohorts()[0];
+    assert_eq!((next.target,next.started,next.anchor,next.deadline),
+        (old.target,old.started,old.anchor,old.deadline));
+    assert_eq!(next.confirmed_losses,1);
+    assert_eq!(next.replacements,1);
+    assert_eq!(next.members.len(),old.desired);
+    assert!(next.members.contains(&id(50)));
+    assert!(!next.members.contains(&id(22)));
+    assert!(!next.members.contains(&id(20))&&!next.members.contains(&id(21)));
+    assert!(!r.object_killed(f.now,22)); // no active matching member
+}
+
+#[test]
+fn round17_omission_or_partial_front_does_not_create_refill_slot(){
+    let (mut f,mut r,mut o)=round17_assembling_fixture();
+    let old=r.combat_cohorts()[0].clone();
+    advance(&mut f,15);
+    // A missing local row alone is not a death.
+    f.front.as_mut().unwrap().units.retain(|u|u.id!=id(22));
+    round17_add(&mut f,50,old.anchor.0,old.anchor.1);
+    r.advance(&f,&mut o);
+    assert_eq!(r.combat_cohorts()[0],old);
+    assert!(r.object_killed(f.now,22));
+    advance(&mut f,15);
+    round17_remove(&mut f,22);
+    f.front.as_mut().unwrap().complete=false;
+    r.advance(&f,&mut o);
+    assert_eq!(r.combat_cohorts()[0],old);
+    advance(&mut f,15);
+    f.front.as_mut().unwrap().complete=true;
+    r.advance(&f,&mut o);
+    let next=&r.combat_cohorts()[0];
+    assert_eq!(next.started,old.started);
+    assert_eq!(next.confirmed_losses,1);
+    assert_eq!(next.replacements,1);
+}
+
+#[test]
+fn round17_understrength_muster_waits_boundedly_for_replacements(){
+    let (mut f,mut r,mut o)=round17_assembling_fixture();
+    let old=r.combat_cohorts()[0].clone();
+    for raw in 22..27{
+        assert!(r.object_killed(2,raw));
+        round17_remove(&mut f,raw);
+    }
+    advance(&mut f,15);
+    r.advance(&f,&mut o);
+    let weak=r.combat_cohorts()[0].clone();
+    assert_eq!(weak.started,old.started);
+    assert_eq!(weak.confirmed_losses,5);
+    assert_eq!(weak.members.len(),5);
+    assert_eq!(weak.replacements,0);
+    assert!(weak.assembling);
+    advance(&mut f,15);
+    round17_add(&mut f,50,old.anchor.0,old.anchor.1);
+    r.advance(&f,&mut o);
+    let repaired=&r.combat_cohorts()[0];
+    assert_eq!(repaired.members.len(),6);
+    assert_eq!(repaired.replacements,1);
+    assert_eq!(repaired.deadline,old.deadline);
+    assert!(repaired.assembling);
+    let delta=old.deadline-f.now;
+    advance(&mut f,delta);
+    r.advance(&f,&mut o);
+    assert!(r.combat_cohorts().is_empty());
+}
+
+
+#[test]
+fn round18_advance_duty_uses_current_unoccupied_approach_post(){
+    let c=contact(90,60,10,true);
+    let mut units=vec![unit(20,2,10,&[c],5,vec![]),unit(21,3,10,&[c],5,vec![])];
+    for i in 0..10u16{
+        let posts=if i==9{vec![post(38,10)]}else{vec![]};
+        units.push(unit(22+i64::from(i),25+i,10,&[c],5,posts));
+    }
+    let mut f=frame(units,vec![c],vec![(1,10)]);
+    let mut r=Runtime::new(1,1,1);let mut o=Orders::default();
+    assert_eq!(r.advance(&f,&mut o),Report::Submitted);
+    assert!(matches!(o.0[0],(actor,Order::CombatMove{style:Maneuver::Close,post:p,..})
+        if actor==id(31)&&p==post(38,10)));
+    // Current mission and authorization still govern every further step.
+    advance(&mut f,15);
+    native(&mut f,31,NativeIntent{mission:Mission::Move,destination:cell(38,10).0,..idle()});
+    r.advance(&f,&mut o);
+    assert_eq!(o.0.len(),1);
 }

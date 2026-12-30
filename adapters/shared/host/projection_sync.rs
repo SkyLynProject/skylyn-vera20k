@@ -1,0 +1,1300 @@
+//! Adapter helper wrapping skylyn::core::projection for the shared host.
+//!
+//! Owns one per-session ProjectionStore, one bounded ProjectionBatch per feed
+//! (own roster and visible contacts), and the session EventInbox. Host survey
+//! code queues complete or partial legal pages; each callback calls
+//! apply_slice (or apply_slice_for_budget with the caller-supplied remaining
+//! budget) and at most ~100 rows are applied per frame. The helper never reads
+//! SDK/host globals directly and contains no StandardPlayer imports.
+//!
+//! Context changes (seat/session/authority epoch/rules digest) go through
+//! observe_context: the core bumps its generation, hides stale rows, invalidates
+//! rules on digest change and quarantines own identity on seat/session change;
+//! this wrapper cancels any in-flight batch queued under the old generation and
+//! recreates the EventInbox when session/match/seat changes.
+//!
+//! Semantic note for own census: queue complete=true only with the same complete
+//! legal owned-alive set used by IdentityLedger (including native-limbo rows).
+//! If only a page or OnMap-only subset is available, queue complete=false; the
+//! core then upserts positively and never removes absent own rows.
+
+pub use skylyn::core::projection::{
+    ContactObservation, ContextChangeReport, Coverage, DirtyMask, EntityKey, EntityScope,
+    EventInbox, FactGroup, FactState, InboxApplyReport, InboxEvent,
+    InboxEventKind, InboxPush, MemoryReport, OwnObservation, ProjectionConfig,
+    ProjectionContext, ProjectionError, ProjectionStats, Revalidation, ScanScope, SliceReport,
+    Visibility,
+};
+use skylyn::core::projection::{ProjectionBatch, ProjectionStore};
+
+/// Conservative default row cap per callback across both feeds while wasm fuel
+/// measurements settle. The host may still pass an explicit measured budget to
+/// `apply_slice`; budget-scaled callers via `apply_slice_for_budget` are capped
+/// here at 2 rows. Raise only after a guest fuel measurement proves headroom.
+pub const SLICE_UNITS_PER_FRAME: usize = 2;
+/// Conservative guest ops charged per applied row when scaling under pressure.
+/// Measured Bot/Copilot wasm guest cost was ~7,000 ops/row for a 17-row own
+/// feed (initial dense insert + index/census overhead), NOT 500 ops/row. Use
+/// 12,000 as the conservative bound until the optimized path is re-measured.
+pub const SLICE_COST_PER_ROW_OPS: i64 = 12_000;
+/// Minimum remaining callback budget before starting projection slice work.
+/// One applied row can cost up to SLICE_COST_PER_ROW_OPS; never start work
+/// below that floor (previously 2,000 let a 500-cost model overspend).
+pub const SLICE_MIN_BUDGET_OPS: i64 = SLICE_COST_PER_ROW_OPS;
+/// Groups checked by revalidate_for_send. Authority must be marked Current by
+/// the legal authority observation bridge; otherwise the check fails closed.
+pub const SEND_GROUPS: [FactGroup; 2] = [FactGroup::Identity, FactGroup::Authority];
+
+/// Derive a bounded apply_slice unit count from the caller-supplied remaining
+/// callback budget (e.g. crate::client::budget_left()). Returns 0 when the
+/// remaining budget is too low to start; returns at most SLICE_UNITS_PER_FRAME.
+pub fn slice_units_for_budget(remaining_ops: i64) -> usize {
+    if remaining_ops < SLICE_MIN_BUDGET_OPS {
+        return 0;
+    }
+    let units = (remaining_ops / SLICE_COST_PER_ROW_OPS) as usize;
+    units.min(SLICE_UNITS_PER_FRAME)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    FeedBusy,
+    Projection(ProjectionError),
+}
+impl From<ProjectionError> for SyncError {
+    fn from(value: ProjectionError) -> Self {
+        Self::Projection(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncSlice {
+    pub requested_units: usize,
+    pub own: Option<SliceReport>,
+    pub contacts: Option<SliceReport>,
+    pub own_error: Option<ProjectionError>,
+    pub contacts_error: Option<ProjectionError>,
+    /// True when the own feed finished (partial or complete, or failed).
+    pub own_done: bool,
+    /// True when the contact feed finished (partial or complete, or failed).
+    pub contacts_done: bool,
+    /// True when the own feed finished as a complete census this call.
+    pub own_complete: bool,
+    /// True when the contact feed finished as a complete scan this call.
+    pub contacts_complete: bool,
+    /// True when no slice work was started (budget too low or no active feed).
+    pub deferred: bool,
+    pub any_progress: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextSyncReport {
+    pub change: ContextChangeReport,
+    pub cancelled_own_rows: usize,
+    pub cancelled_contact_rows: usize,
+    pub inbox_reset: bool,
+    pub authority_barrier: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoverageSnapshot {
+    pub own: Coverage,
+    pub visible: Coverage,
+    pub own_active: bool,
+    pub own_complete_queued: bool,
+    pub own_pending_rows: usize,
+    pub contacts_active: bool,
+    pub contacts_complete_queued: bool,
+    pub contact_pending_rows: usize,
+    pub context_generation: u64,
+    pub continuity_gap: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncMetrics {
+    pub stats: ProjectionStats,
+    pub memory: MemoryReport,
+    pub coverage: CoverageSnapshot,
+    pub own_slices: u64,
+    pub contact_slices: u64,
+    pub empty_slices: u64,
+    pub own_errors: u64,
+    pub contact_errors: u64,
+    pub events_seeded: u64,
+    pub inbox_len: usize,
+    pub inbox_gap: bool,
+    pub inbox_overflow_dropped: u64,
+    pub inbox_merged_hints: u64,
+    pub inbox_pending_hint_markers: usize,
+    pub inbox_duplicate_tickets: u64,
+    pub inbox_stale_sessions: u64,
+    pub inbox_late_ignored: u64,
+    pub last_context: ContextSyncReport,
+}
+
+/// Cheap pre-send token captured when a plan observes an entity row. The token
+/// is valid only while the same context generation and row versions remain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevisionToken {
+    pub key: EntityKey,
+    pub context_generation: u64,
+    pub version: u64,
+    pub owner_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FeedState {
+    active: bool,
+    complete: bool,
+}
+
+/// Per-session projection wrapper used by the shared host callbacks.
+pub struct ProjectionSync {
+    store: ProjectionStore,
+    own_batch: ProjectionBatch,
+    contact_batch: ProjectionBatch,
+    own_feed: FeedState,
+    contact_feed: FeedState,
+    inbox: EventInbox,
+    own_slices: u64,
+    contact_slices: u64,
+    empty_slices: u64,
+    own_errors: u64,
+    contact_errors: u64,
+    events_seeded: u64,
+    last_context: ContextSyncReport,
+}
+
+impl ProjectionSync {
+    pub fn new(context: ProjectionContext, config: ProjectionConfig) -> Self {
+        let config = config.sanitized();
+        let inbox_capacity = config.event_capacity;
+        let session = context.session;
+        Self {
+            store: ProjectionStore::new(context, config),
+            own_batch: ProjectionBatch::new(),
+            contact_batch: ProjectionBatch::new(),
+            own_feed: FeedState::default(),
+            contact_feed: FeedState::default(),
+            inbox: EventInbox::new(session, inbox_capacity),
+            own_slices: 0,
+            contact_slices: 0,
+            empty_slices: 0,
+            own_errors: 0,
+            contact_errors: 0,
+            events_seeded: 0,
+            last_context: ContextSyncReport::default(),
+        }
+    }
+
+    pub fn with_defaults(context: ProjectionContext) -> Self {
+        Self::new(context, ProjectionConfig::default())
+    }
+
+    pub fn store(&self) -> &ProjectionStore {
+        &self.store
+    }
+
+    /// Escape hatch for domain updates (mark_fact, set_flags, refresh_rule_batch,
+    /// houses, cleanup_stale_rows). Context changes and row feeds must go through
+    /// this wrapper so generation and batch invariants remain coherent.
+    pub fn store_mut(&mut self) -> &mut ProjectionStore {
+        &mut self.store
+    }
+
+    pub fn context(&self) -> ProjectionContext {
+        self.store.context()
+    }
+
+    pub fn session(&self) -> u64 {
+        self.store.context().session
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.store.generation()
+    }
+
+    pub fn inbox(&self) -> &EventInbox {
+        &self.inbox
+    }
+
+    pub fn own_active(&self) -> bool {
+        self.own_feed.active
+    }
+
+    pub fn contacts_active(&self) -> bool {
+        self.contact_feed.active
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !self.own_feed.active && !self.contact_feed.active
+    }
+
+    pub fn own_pending_rows(&self) -> usize {
+        if self.own_feed.active {
+            self.own_batch.remaining()
+        } else {
+            0
+        }
+    }
+
+    pub fn contact_pending_rows(&self) -> usize {
+        if self.contact_feed.active {
+            self.contact_batch.remaining()
+        } else {
+            0
+        }
+    }
+
+    pub fn remaining_rows(&self) -> usize {
+        self.own_pending_rows() + self.contact_pending_rows()
+    }
+
+    /// Queue one legal own page (or a complete same-frame owned-alive census).
+    /// Returns the number of rows queued. Fails with FeedBusy while the previous
+    /// own feed is still draining. Complete inputs require tick > last complete
+    /// own tick (enforced by the core on the first slice).
+    pub fn queue_own(
+        &mut self,
+        tick: u64,
+        complete: bool,
+        rows: impl IntoIterator<Item = OwnObservation>,
+    ) -> Result<usize, SyncError> {
+        if self.own_feed.active {
+            return Err(SyncError::FeedBusy);
+        }
+        self.own_batch = ProjectionBatch::new();
+        let rows: Vec<OwnObservation> = rows.into_iter().collect();
+        let total = rows.len();
+        let generation = self.store.generation();
+        self.own_batch.queue_own(tick, generation, complete, rows)?;
+        self.own_feed = FeedState {
+            active: true,
+            complete,
+        };
+        Ok(total)
+    }
+
+    /// Convenience for host (raw, type) own census/page rows.
+    pub fn queue_own_natives(
+        &mut self,
+        tick: u64,
+        complete: bool,
+        rows: impl IntoIterator<Item = (i64, i64)>,
+    ) -> Result<usize, SyncError> {
+        self.queue_own(
+            tick,
+            complete,
+            rows.into_iter()
+                .map(|(native, ty)| OwnObservation::new(native, ty)),
+        )
+    }
+
+    /// Queue one legal visible-contact page or complete visible scan.
+    pub fn queue_contacts(
+        &mut self,
+        tick: u64,
+        complete: bool,
+        rows: impl IntoIterator<Item = ContactObservation>,
+    ) -> Result<usize, SyncError> {
+        if self.contact_feed.active {
+            return Err(SyncError::FeedBusy);
+        }
+        self.contact_batch = ProjectionBatch::new();
+        let rows: Vec<ContactObservation> = rows.into_iter().collect();
+        let total = rows.len();
+        let generation = self.store.generation();
+        self.contact_batch
+            .queue_contacts(tick, generation, complete, rows)?;
+        self.contact_feed = FeedState {
+            active: true,
+            complete,
+        };
+        Ok(total)
+    }
+
+    /// Convenience for host (native, type, owner) visible contact rows.
+    pub fn queue_contact_natives(
+        &mut self,
+        tick: u64,
+        complete: bool,
+        rows: impl IntoIterator<Item = (i64, i64, i64)>,
+    ) -> Result<usize, SyncError> {
+        self.queue_contacts(
+            tick,
+            complete,
+            rows.into_iter()
+                .map(|(native, ty, owner)| ContactObservation::new(native, ty, owner)),
+        )
+    }
+
+    /// Apply up to max_units rows in total across active feeds this callback.
+    /// When both feeds are active the budget is split fairly (~half each).
+    /// Errors are explicit in SyncSlice and cancel only the failing feed; the
+    /// remaining queued rows of that feed are discarded with the error report.
+    pub fn apply_slice(&mut self, max_units: usize, now: u64) -> SyncSlice {
+        let max_units = max_units.max(1);
+        let mut out = SyncSlice {
+            requested_units: max_units,
+            ..SyncSlice::default()
+        };
+        let own_active = self.own_feed.active;
+        let contacts_active = self.contact_feed.active;
+        if !own_active && !contacts_active {
+            out.deferred = true;
+            self.empty_slices = self.empty_slices.saturating_add(1);
+            return out;
+        }
+        let (own_budget, contact_budget) = match (own_active, contacts_active) {
+            (true, true) => {
+                let own = max_units.div_ceil(2);
+                (own, max_units - own)
+            }
+            (true, false) => (max_units, 0),
+            (false, true) => (0, max_units),
+            (false, false) => (0, 0),
+        };
+        if own_active && own_budget > 0 {
+            match self
+                .own_batch
+                .apply_slice(&mut self.store, own_budget, now)
+            {
+                Ok(report) => {
+                    out.own = Some(report);
+                    out.any_progress |= report.examined > 0;
+                    self.own_slices = self.own_slices.saturating_add(1);
+                    if self.own_batch.is_done() {
+                        out.own_done = true;
+                        out.own_complete = report.own_complete;
+                        self.own_batch = ProjectionBatch::new();
+                        self.own_feed = FeedState::default();
+                    }
+                }
+                Err(error) => {
+                    out.own_error = Some(error);
+                    out.own_done = true;
+                    self.own_errors = self.own_errors.saturating_add(1);
+                    self.own_batch = ProjectionBatch::new();
+                    self.own_feed = FeedState::default();
+                }
+            }
+        }
+        if contacts_active && contact_budget > 0 {
+            match self
+                .contact_batch
+                .apply_slice(&mut self.store, contact_budget, now)
+            {
+                Ok(report) => {
+                    out.contacts = Some(report);
+                    out.any_progress |= report.examined > 0;
+                    self.contact_slices = self.contact_slices.saturating_add(1);
+                    if self.contact_batch.is_done() {
+                        out.contacts_done = true;
+                        out.contacts_complete = report.contacts_complete;
+                        self.contact_batch = ProjectionBatch::new();
+                        self.contact_feed = FeedState::default();
+                    }
+                }
+                Err(error) => {
+                    out.contacts_error = Some(error);
+                    out.contacts_done = true;
+                    self.contact_errors = self.contact_errors.saturating_add(1);
+                    self.contact_batch = ProjectionBatch::new();
+                    self.contact_feed = FeedState::default();
+                }
+            }
+        }
+        if out.own.is_none() && out.contacts.is_none() {
+            self.empty_slices = self.empty_slices.saturating_add(1);
+        }
+        out
+    }
+
+    /// Apply a slice scaled to the caller-supplied remaining callback budget.
+    /// No work is started when remaining_ops < SLICE_MIN_BUDGET_OPS.
+    pub fn apply_slice_for_budget(&mut self, now: u64, remaining_ops: i64) -> SyncSlice {
+        let units = slice_units_for_budget(remaining_ops);
+        if units == 0 {
+            self.empty_slices = self.empty_slices.saturating_add(1);
+            return SyncSlice {
+                deferred: true,
+                ..SyncSlice::default()
+            };
+        }
+        self.apply_slice(units, now)
+    }
+
+    pub fn own_coverage(&self) -> Coverage {
+        self.store.own_coverage()
+    }
+
+    pub fn visible_coverage(&self) -> Coverage {
+        self.store.visible_coverage()
+    }
+
+    pub fn own_complete(&self) -> bool {
+        self.store.own_coverage().is_complete()
+    }
+
+    pub fn visible_complete(&self) -> bool {
+        self.store.visible_coverage().is_complete()
+    }
+
+    pub fn own_complete_empty(&self) -> bool {
+        self.store.own_complete_empty()
+    }
+
+    pub fn visible_complete_empty(&self) -> bool {
+        self.store.visible_complete_empty()
+    }
+
+    pub fn coverage(&self) -> CoverageSnapshot {
+        let own_active = self.own_feed.active;
+        let contacts_active = self.contact_feed.active;
+        CoverageSnapshot {
+            own: self.store.own_coverage(),
+            visible: self.store.visible_coverage(),
+            own_active,
+            own_complete_queued: own_active && self.own_feed.complete,
+            own_pending_rows: if own_active {
+                self.own_batch.remaining()
+            } else {
+                0
+            },
+            contacts_active,
+            contacts_complete_queued: contacts_active && self.contact_feed.complete,
+            contact_pending_rows: if contacts_active {
+                self.contact_batch.remaining()
+            } else {
+                0
+            },
+            context_generation: self.store.generation(),
+            continuity_gap: self.store.is_continuity_gap(),
+        }
+    }
+
+    /// Observe seat/session/authority epoch/rules digest changes. Any changed
+    /// context bumps the core generation; in-flight feeds queued under the old
+    /// generation are cancelled (explicit counts in the report). Session/
+    /// match/seat changes also recreate the EventInbox for the new session.
+    pub fn observe_context(&mut self, next: ProjectionContext) -> ContextSyncReport {
+        let old = self.store.context();
+        let change = self.store.observe_context(next);
+        if !change.changed {
+            self.last_context = ContextSyncReport {
+                change,
+                cancelled_own_rows: 0,
+                cancelled_contact_rows: 0,
+                inbox_reset: false,
+                authority_barrier: self.store.authority_barrier(),
+            };
+            return self.last_context;
+        }
+        let cancelled_own_rows = if self.own_feed.active {
+            self.own_batch.remaining()
+        } else {
+            0
+        };
+        let cancelled_contact_rows = if self.contact_feed.active {
+            self.contact_batch.remaining()
+        } else {
+            0
+        };
+        self.own_batch = ProjectionBatch::new();
+        self.own_feed = FeedState::default();
+        self.contact_batch = ProjectionBatch::new();
+        self.contact_feed = FeedState::default();
+        let reset_inbox = next.match_id != old.match_id
+            || next.session != old.session
+            || next.seat != old.seat;
+        if reset_inbox {
+            let capacity = self.store.config().event_capacity;
+            self.inbox = EventInbox::new(next.session, capacity);
+        }
+        self.last_context = ContextSyncReport {
+            change,
+            cancelled_own_rows,
+            cancelled_contact_rows,
+            inbox_reset: reset_inbox,
+            authority_barrier: self.store.authority_barrier(),
+        };
+        self.last_context
+    }
+
+    /// Convenience for host tick: build ProjectionContext from individual
+    /// values and observe it. Pass rule_digest 0 when rules are unavailable.
+    pub fn observe_context_fields(
+        &mut self,
+        match_id: u64,
+        session: u64,
+        seat: i64,
+        authority_epoch: u64,
+        rule_digest: u64,
+    ) -> ContextSyncReport {
+        self.observe_context(ProjectionContext {
+            match_id,
+            session,
+            seat,
+            authority_epoch,
+            rule_digest,
+        })
+    }
+
+    pub fn last_context_report(&self) -> ContextSyncReport {
+        self.last_context
+    }
+
+    /// Resolve the projection EntityKey for the current-generation own row of a
+    /// native handle. Keys carry the projection's own incarnation; do not reuse
+    /// host IdentityLedger incarnations blindly.
+    pub fn own_key_for_native(&self, native: i64) -> Option<EntityKey> {
+        self.store
+            .row_by_native(EntityScope::Own, native)
+            .map(|row| row.key)
+    }
+
+    /// Resolve the projection EntityKey for a current-generation contact row
+    /// (visible or hidden/last-known).
+    pub fn contact_key_for_native(&self, native: i64) -> Option<EntityKey> {
+        self.store
+            .row_by_native(EntityScope::Contact, native)
+            .map(|row| row.key)
+    }
+
+    pub fn key_for_native(&self, scope: EntityScope, native: i64) -> Option<EntityKey> {
+        self.store.row_by_native(scope, native).map(|row| row.key)
+    }
+
+    // -- cheap pre-send revision / revalidation ----------------------------
+
+    pub fn revision_token(&self, key: EntityKey) -> Option<RevisionToken> {
+        let row = self.store.row_by_key(key)?;
+        Some(RevisionToken {
+            key,
+            context_generation: row.context_generation,
+            version: row.version,
+            owner_revision: row.owner_revision,
+        })
+    }
+
+    /// Cheap revision/context check; no Host reads.
+    pub fn cheap_revision(&self, token: RevisionToken) -> bool {
+        token.context_generation == self.store.generation()
+            && self.store.cheap_revision_check(
+                token.key,
+                token.version,
+                token.owner_revision,
+            )
+    }
+
+    pub fn cheap_revision_check(
+        &self,
+        key: EntityKey,
+        expected_version: u64,
+        expected_owner_revision: u64,
+    ) -> bool {
+        self.store
+            .cheap_revision_check(key, expected_version, expected_owner_revision)
+    }
+
+    /// Cheap freshness/authority/rules revalidation; callers pass the fact
+    /// groups their final send depends on. Final Host admission remains
+    /// authoritative after this guest check.
+    pub fn revalidate(
+        &self,
+        key: EntityKey,
+        groups: &[FactGroup],
+        now: u64,
+        max_age: u64,
+    ) -> Revalidation {
+        self.store.revalidate(key, groups, now, max_age)
+    }
+
+    /// Final-send convenience over SEND_GROUPS (Identity + Authority). Authority
+    /// must be marked Current by the legal authority-fact bridge; otherwise this
+    /// fails closed.
+    pub fn revalidate_for_send(&self, key: EntityKey, now: u64, max_age: u64) -> Revalidation {
+        self.store.revalidate(key, &SEND_GROUPS, now, max_age)
+    }
+
+    // -- event inbox seeding / drain ---------------------------------------
+
+    /// Push a host event into the bounded session inbox. now is the logical
+    /// current frame; future-tick events are rejected by the inbox.
+    pub fn seed_event(&mut self, event: InboxEvent, now: u64) -> InboxPush {
+        self.events_seeded = self.events_seeded.saturating_add(1);
+        self.inbox.push(event, now)
+    }
+
+    pub fn seed_hint(
+        &mut self,
+        key: EntityKey,
+        field: DirtyMask,
+        tick: u64,
+        now: u64,
+    ) -> InboxPush {
+        let event = InboxEvent::hint(tick, self.session(), key, field);
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_hint_native(
+        &mut self,
+        scope: EntityScope,
+        native: i64,
+        field: DirtyMask,
+        tick: u64,
+        now: u64,
+    ) -> Option<InboxPush> {
+        let key = self.key_for_native(scope, native)?;
+        Some(self.seed_hint(key, field, tick, now))
+    }
+
+    pub fn seed_birth(&mut self, key: EntityKey, tick: u64, now: u64) -> InboxPush {
+        let event = InboxEvent::new(tick, self.session(), InboxEventKind::Birth, Some(key));
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_death(&mut self, key: EntityKey, tick: u64, now: u64) -> InboxPush {
+        let event = InboxEvent::new(tick, self.session(), InboxEventKind::Death, Some(key));
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_owner_changed(
+        &mut self,
+        key: EntityKey,
+        owner: i64,
+        tick: u64,
+        now: u64,
+    ) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::OwnerChanged,
+            Some(key),
+        )
+        .owner(owner);
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_visibility_lost(
+        &mut self,
+        key: EntityKey,
+        tick: u64,
+        now: u64,
+    ) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::VisibilityLost,
+            Some(key),
+        );
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_control_lost(&mut self, key: EntityKey, tick: u64, now: u64) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::ControlLost,
+            Some(key),
+        );
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_manual_hold(&mut self, key: EntityKey, tick: u64, now: u64) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::ManualHold,
+            Some(key),
+        );
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_user_takeover(&mut self, key: EntityKey, tick: u64, now: u64) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::UserTakeover,
+            Some(key),
+        );
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_receipt(
+        &mut self,
+        key: EntityKey,
+        issuer: u64,
+        ticket: u64,
+        tick: u64,
+        now: u64,
+    ) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::DispatchReceipt,
+            Some(key),
+        )
+        .receipt(issuer, ticket);
+        self.seed_event(event, now)
+    }
+
+    pub fn seed_continuity_gap(&mut self, tick: u64, now: u64) -> InboxPush {
+        let event = InboxEvent::new(
+            tick,
+            self.session(),
+            InboxEventKind::ContinuityGap,
+            None,
+        );
+        self.seed_event(event, now)
+    }
+
+    /// Bounded seeding of dirty hints from current own rows (deterministic
+    /// native order). Returns how many hint events were accepted by the inbox.
+    pub fn seed_dirty_hints(
+        &mut self,
+        tick: u64,
+        now: u64,
+        limit: usize,
+    ) -> usize {
+        let rows: Vec<(EntityKey, DirtyMask)> = self
+            .store
+            .own_rows()
+            .filter(|r| !r.dirty.is_empty())
+            .take(limit.max(1))
+            .map(|r| (r.key, r.dirty))
+            .collect();
+        let mut accepted = 0usize;
+        for (key, dirty) in rows {
+            match self.seed_hint(key, dirty, tick, now) {
+                InboxPush::Queued | InboxPush::Merged | InboxPush::HintStored => {
+                    accepted += 1;
+                }
+                _ => {}
+            }
+        }
+        accepted
+    }
+
+    /// Apply up to max inbox events to the projection (critical/high first).
+    pub fn drain_inbox(&mut self, max: usize, now: u64) -> InboxApplyReport {
+        self.store.apply_inbox(&mut self.inbox, max, now)
+    }
+
+    pub fn inbox_gap(&self) -> bool {
+        self.inbox.has_gap()
+    }
+
+    /// Explicitly clear inbox overflow gap after bounded host reconcile. Never
+    /// fabricates missing receipts; callers should stop dangerous sends while
+    /// the gap is set.
+    pub fn clear_inbox_gap_after_reconcile(&mut self) -> bool {
+        self.inbox.clear_gap_after_reconcile()
+    }
+
+    // -- metrics ------------------------------------------------------------
+
+    pub fn memory_report(&self) -> MemoryReport {
+        self.store.memory_report()
+    }
+
+    pub fn stats(&self) -> ProjectionStats {
+        self.store.stats()
+    }
+
+    pub fn metrics(&self) -> SyncMetrics {
+        let coverage = self.coverage();
+        SyncMetrics {
+            stats: self.store.stats(),
+            memory: self.store.memory_report(),
+            coverage,
+            own_slices: self.own_slices,
+            contact_slices: self.contact_slices,
+            empty_slices: self.empty_slices,
+            own_errors: self.own_errors,
+            contact_errors: self.contact_errors,
+            events_seeded: self.events_seeded,
+            inbox_len: self.inbox.len(),
+            inbox_gap: self.inbox.has_gap(),
+            inbox_overflow_dropped: self.inbox.overflow_dropped(),
+            inbox_merged_hints: self.inbox.merged_hints(),
+            inbox_pending_hint_markers: self.inbox.pending_hint_markers(),
+            inbox_duplicate_tickets: self.inbox.duplicate_tickets(),
+            inbox_stale_sessions: self.inbox.stale_sessions(),
+            inbox_late_ignored: self.inbox.late_ignored(),
+            last_context: self.last_context,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(session: u64, seat: i64) -> ProjectionContext {
+        ProjectionContext {
+            match_id: 1,
+            session,
+            seat,
+            authority_epoch: 1,
+            rule_digest: 0x11,
+        }
+    }
+
+    fn drain_own(sync: &mut ProjectionSync, now: u64) -> Vec<SyncSlice> {
+        let mut out = Vec::new();
+        loop {
+            let slice = sync.apply_slice(SLICE_UNITS_PER_FRAME, now);
+            out.push(slice);
+            if !sync.own_active() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn budget_scaling_caps_at_2_and_defers_below_one_row_cost() {
+        assert_eq!(SLICE_UNITS_PER_FRAME, 2);
+        assert_eq!(SLICE_COST_PER_ROW_OPS, 12_000);
+        assert_eq!(SLICE_MIN_BUDGET_OPS, SLICE_COST_PER_ROW_OPS);
+        assert_eq!(slice_units_for_budget(500_000), 2);
+        assert_eq!(slice_units_for_budget(100_000), 2);
+        assert_eq!(slice_units_for_budget(24_000), 2);
+        assert_eq!(slice_units_for_budget(12_000), 1);
+        assert_eq!(slice_units_for_budget(11_999), 0);
+        assert_eq!(slice_units_for_budget(2_000), 0);
+        assert_eq!(slice_units_for_budget(0), 0);
+        assert_eq!(slice_units_for_budget(-5), 0);
+        // Budget-scaled apply never starts below one row cost and caps at 2 rows.
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        sync.queue_own_natives(1, false, (1..=10).map(|n| (n, 100))).unwrap();
+        let deferred = sync.apply_slice_for_budget(1, 11_999);
+        assert!(deferred.deferred && !deferred.any_progress);
+        assert_eq!(sync.own_pending_rows(), 10);
+        let capped = sync.apply_slice_for_budget(1, 500_000);
+        assert_eq!(capped.requested_units, 2);
+        assert_eq!(capped.own.unwrap().own_applied, 2);
+        assert_eq!(sync.own_pending_rows(), 8);
+        let one = sync.apply_slice_for_budget(1, 12_000);
+        assert_eq!(one.requested_units, 1);
+        assert_eq!(one.own.unwrap().own_applied, 1);
+        assert_eq!(sync.own_pending_rows(), 7);
+        let two = sync.apply_slice_for_budget(1, 24_000);
+        assert_eq!(two.requested_units, 2);
+        assert_eq!(two.own.unwrap().own_applied, 2);
+    }
+
+    #[test]
+    fn partial_own_page_drains_in_bounded_slices_and_stays_partial() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        let total = sync
+            .queue_own_natives(1, false, (1..=250).map(|n| (n, 100)))
+            .unwrap();
+        assert_eq!(total, 250);
+        assert_eq!(sync.own_pending_rows(), 250);
+        assert!(sync.own_active());
+        assert!(sync.own_coverage().is_partial() || sync.own_coverage() == Coverage::Unavailable);
+        // Busy while active.
+        assert_eq!(
+            sync.queue_own_natives(1, false, [(999, 100)]),
+            Err(SyncError::FeedBusy)
+        );
+        let mut slices = 0usize;
+        let mut applied = 0usize;
+        loop {
+            let slice = sync.apply_slice(100, 1);
+            assert_eq!(slice.requested_units, 100);
+            assert!(slice.own_error.is_none());
+            assert!(slice.contacts.is_none());
+            let report = slice.own.expect("own slice report");
+            assert!(report.own_applied <= 100);
+            applied += report.own_applied;
+            slices += 1;
+            if slice.own_done {
+                assert!(!slice.own_complete);
+                break;
+            }
+            assert!(slices < 10);
+        }
+        assert_eq!(applied, 250);
+        assert_eq!(slices, 3);
+        assert_eq!(sync.store().own_len(), 250);
+        assert!(!sync.own_active());
+        assert_eq!(sync.own_pending_rows(), 0);
+        assert!(matches!(sync.own_coverage(), Coverage::Partial { .. }));
+        assert!(!sync.own_complete());
+        // A subsequent partial page is accepted after the previous feed drains.
+        assert_eq!(sync.queue_own_natives(2, false, [(251, 100)]), Ok(1));
+        let slice = sync.apply_slice(100, 2);
+        assert!(slice.own_done && !slice.own_complete);
+        assert_eq!(sync.store().own_len(), 251);
+        assert!(matches!(sync.own_coverage(), Coverage::Partial { .. }));
+    }
+
+    #[test]
+    fn complete_own_census_reconciles_only_at_completion_and_can_be_empty() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        sync.queue_own_natives(1, true, [(1, 100), (2, 100), (3, 100)])
+            .unwrap();
+        drain_own(&mut sync, 1);
+        assert!(sync.own_complete());
+        assert_eq!(sync.store().own_len(), 3);
+
+        // Next complete census has 150 rows (one old excluded). First 100-row
+        // slice must leave the feed active and coverage Partial; the final slice
+        // publishes Complete at tick 2.
+        let rows: Vec<(i64, i64)> = (1..=150).map(|n| (n, 100)).collect();
+        assert_eq!(sync.queue_own_natives(2, true, rows), Ok(150));
+        let first = sync.apply_slice(100, 2);
+        assert!(first.own.is_some());
+        assert!(!first.own_done);
+        assert!(sync.own_active());
+        assert_eq!(sync.own_pending_rows(), 50);
+        assert!(matches!(sync.own_coverage(), Coverage::Partial { .. }));
+        assert!(!sync.own_complete());
+        assert!(sync.coverage().own_complete_queued);
+        let second = sync.apply_slice(100, 2);
+        assert!(second.own_done && second.own_complete);
+        assert!(!sync.own_active());
+        assert_eq!(sync.own_coverage(), Coverage::Complete { at: 2, scope: ScanScope::OwnRoster });
+        assert!(sync.own_complete());
+        assert_eq!(sync.store().own_len(), 150);
+        assert!(sync.own_key_for_native(1).is_some());
+        assert!(sync.own_key_for_native(150).is_some());
+
+        // Complete empty census is legal and distinct for honest CompleteEmpty.
+        sync.queue_own_natives(3, true, Vec::<(i64, i64)>::new())
+            .unwrap();
+        let empty = sync.apply_slice(100, 3);
+        assert!(empty.own_done && empty.own_complete);
+        assert!(sync.own_complete());
+        assert!(sync.own_complete_empty());
+        assert_eq!(sync.store().own_len(), 0);
+        assert!(matches!(sync.own_coverage(), Coverage::Complete { at: 3, .. }));
+    }
+
+    #[test]
+    fn contact_complete_scan_hides_absent_but_never_marks_dead_without_evidence() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        sync.queue_contact_natives(1, true, [(10, 200, 3), (11, 200, 3)])
+            .unwrap();
+        let s = sync.apply_slice(100, 1);
+        assert!(s.contacts_done && s.contacts_complete);
+        assert_eq!(sync.store().visible_len(), 2);
+        assert!(sync.visible_complete());
+        assert_eq!(sync.visible_coverage(), Coverage::Complete { at: 1, scope: ScanScope::VisibleContacts });
+        let key10 = sync.contact_key_for_native(10).unwrap();
+        let key11 = sync.contact_key_for_native(11).unwrap();
+
+        // Tick 2 complete visible scan sees only 10; 11 becomes Hidden/LastKnown.
+        sync.queue_contact_natives(2, true, [(10, 200, 3)]).unwrap();
+        let s = sync.apply_slice(100, 2);
+        assert!(s.contacts_done && s.contacts_complete);
+        assert_eq!(sync.store().visible_len(), 1);
+        assert_eq!(sync.store().hidden_len(), 1);
+        assert!(sync.visible_complete());
+        assert_eq!(sync.store().row_by_native(EntityScope::Contact, 11).unwrap().visibility, Visibility::Hidden);
+        assert!(!sync.store().is_dead(key11));
+        let rv = sync.revalidate(key11, &[FactGroup::Identity], 2, 10);
+        assert!(rv.allows_strategic());
+        assert!(!rv.allows_irreversible());
+        assert!(sync.store().row_by_key(key11).is_some());
+
+        // Explicit death evidence is the only path to Gone/dead.
+        assert_eq!(sync.seed_death(key11, 3, 3), InboxPush::Queued);
+        let report = sync.drain_inbox(10, 3);
+        assert!(report.deaths >= 1);
+        assert!(sync.store().is_dead(key11));
+        assert_eq!(sync.revalidate(key11, &[FactGroup::Identity], 3, 10), Revalidation::Dead);
+        assert_eq!(sync.contact_key_for_native(10), Some(key10));
+    }
+
+    #[test]
+    fn both_feeds_share_bounded_slice_budget_fairly() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        sync.queue_own_natives(1, false, (1..=20).map(|n| (n, 100)))
+            .unwrap();
+        sync.queue_contact_natives(1, false, (100..=119).map(|n| (n, 200, 3)))
+            .unwrap();
+        assert_eq!(sync.remaining_rows(), 40);
+        let first = sync.apply_slice(10, 1);
+        let own_report = first.own.expect("own slice");
+        let contact_report = first.contacts.expect("contact slice");
+        assert_eq!(own_report.own_applied, 5);
+        assert_eq!(contact_report.contacts_applied, 5);
+        assert_eq!(first.own.unwrap().examined + first.contacts.unwrap().examined, 10);
+        assert!(!sync.own_active() || !sync.contacts_active() || sync.remaining_rows() == 30);
+        let mut guard = 0;
+        while !sync.is_idle() {
+            let s = sync.apply_slice(10, 1);
+            assert!(s.requested_units == 10);
+            if let Some(r) = s.own {
+                assert!(r.own_applied <= 5);
+            }
+            if let Some(r) = s.contacts {
+                assert!(r.contacts_applied <= 5);
+            }
+            guard += 1;
+            assert!(guard < 20, "both feeds must drain in bounded slices");
+        }
+        assert_eq!(sync.store().own_len(), 20);
+        assert_eq!(sync.store().visible_len(), 20);
+        // Drain when idle is explicitly deferred, not an error.
+        let idle = sync.apply_slice(100, 2);
+        assert!(idle.deferred && !idle.any_progress);
+        let idle_budget = sync.apply_slice_for_budget(2, 1_000);
+        assert!(idle_budget.deferred);
+        assert!(sync.own_key_for_native(1).is_some());
+    }
+
+    #[test]
+    fn context_change_cancels_inflight_and_resets_inbox_on_session_change() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        sync.queue_own_natives(1, false, (1..=20).map(|n| (n, 100)))
+            .unwrap();
+        let _ = sync.apply_slice(5, 1);
+        assert_eq!(sync.own_pending_rows(), 15);
+
+        // Same seat/session but rules digest changes -> generation bump and
+        // in-flight feed cancelled; nothing from old generation is applied later.
+        let report = sync.observe_context(ProjectionContext {
+            rule_digest: 0x22,
+            ..ctx(9, 7)
+        });
+        assert!(report.change.changed && report.change.rules_invalidated);
+        assert_eq!(report.change.generation, 2);
+        assert_eq!(report.cancelled_own_rows, 15);
+        assert!(!report.inbox_reset);
+        assert!(!sync.own_active());
+        assert_eq!(sync.own_pending_rows(), 0);
+        assert_eq!(sync.store().own_rows().count(), 0);
+        assert_eq!(sync.store().stale_row_count(), 5);
+
+        // Re-queue under new generation; rows receive the new context generation.
+        sync.queue_own_natives(2, true, [(1, 100), (2, 100)])
+            .unwrap();
+        let done = sync.apply_slice(100, 2);
+        assert!(done.own_done && done.own_complete);
+        assert_eq!(sync.generation(), 2);
+        let key = sync.own_key_for_native(1).unwrap();
+        assert_eq!(sync.store().row_by_key(key).unwrap().context_generation, 2);
+
+        // Seed an event, then switch session/seat: inbox is recreated for the
+        // new session and the core quarantines the old own identity/coverage.
+        let _ = sync.seed_hint(key, DirtyMask::COMBAT, 2, 2);
+        assert_eq!(sync.inbox().session(), 9);
+        let report = sync.observe_context(ProjectionContext {
+            match_id: 1,
+            session: 10,
+            seat: 8,
+            authority_epoch: 2,
+            rule_digest: 0x22,
+        });
+        assert!(report.change.changed && report.change.seat_changed);
+        assert!(report.inbox_reset);
+        assert_eq!(sync.inbox().session(), 10);
+        assert!(sync.inbox().is_empty());
+        assert!(sync.store().is_continuity_gap());
+        assert_eq!(sync.revalidate(key, &[FactGroup::Identity], 2, 10), Revalidation::Quarantined);
+        assert!(sync.own_coverage() == Coverage::Unavailable);
+        // Observing the identical context again is a no-op.
+        let again = sync.observe_context_fields(1, 10, 8, 2, 0x22);
+        assert!(!again.change.changed);
+        assert_eq!(sync.generation(), report.change.generation);
+    }
+
+    #[test]
+    fn revision_token_and_send_revalidation_fail_closed_on_changes() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        sync.queue_own_natives(5, true, [(10, 100), (11, 100)])
+            .unwrap();
+        let done = sync.apply_slice(100, 5);
+        assert!(done.own_done && done.own_complete);
+        let key = sync.own_key_for_native(10).unwrap();
+        let key11 = sync.own_key_for_native(11).unwrap();
+        assert!(sync.store_mut().mark_fact(key, FactGroup::Authority, FactState::Current, 5));
+        assert_eq!(sync.revalidate_for_send(key, 5, 10), Revalidation::Current);
+        let token = sync.revision_token(key).unwrap();
+        assert_eq!(token.context_generation, 1);
+        assert!(sync.cheap_revision(token));
+        assert!(sync.cheap_revision_check(key, token.version, token.owner_revision));
+
+        // Aging past max_age fails closed.
+        assert!(matches!(
+            sync.revalidate_for_send(key, 20, 10),
+            Revalidation::Stale { group: FactGroup::Identity, .. }
+        ));
+        assert!(matches!(
+            sync.revalidate(key, &[FactGroup::Identity], 5, 0),
+            Revalidation::Current
+        ));
+
+        // A manual hold refuses Authority before final send.
+        assert!(sync.store_mut().set_flags(key, 1 << 5, 6));
+        assert!(matches!(
+            sync.revalidate_for_send(key, 6, 10),
+            Revalidation::Stale { group: FactGroup::Authority, state: FactState::Refused, .. }
+        ));
+        // Row version/owner revision changed -> old cheap token invalid.
+        assert!(!sync.cheap_revision(token));
+        let fresh = sync.revision_token(key).unwrap();
+        assert!(sync.cheap_revision(fresh));
+
+        // Authority epoch/context change hides old rows; token and keys fail.
+        let report = sync.observe_context(ProjectionContext {
+            authority_epoch: 2,
+            ..ctx(9, 7)
+        });
+        assert!(report.change.authority_invalidated);
+        assert!(!sync.cheap_revision(fresh));
+        assert_eq!(sync.revalidate_for_send(key, 6, 10), Revalidation::Missing);
+        assert_eq!(sync.own_key_for_native(10), None);
+        assert_eq!(sync.revision_token(key11), None);
+    }
+
+    #[test]
+    fn inbox_seeding_drain_receipts_and_overflow_gap() {
+        let mut config = ProjectionConfig::default();
+        config.event_capacity = 4;
+        let mut sync = ProjectionSync::new(ctx(9, 7), config);
+        sync.queue_own_natives(1, true, [(10, 100), (11, 100)])
+            .unwrap();
+        let done = sync.apply_slice(100, 1);
+        assert!(done.own_done);
+        let key = sync.own_key_for_native(10).unwrap();
+
+        // Dirty hint seeds and drains into the row dirty mask.
+        assert_eq!(sync.seed_hint(key, DirtyMask::COMBAT, 1, 1), InboxPush::Queued);
+        let report = sync.drain_inbox(10, 1);
+        assert!(report.dirtied >= 1);
+        assert!(sync.store().row_by_key(key).unwrap().dirty.contains(DirtyMask::COMBAT));
+
+        // Owner change and receipt seeding; receipt archive/duplicate handling.
+        assert_eq!(sync.seed_owner_changed(key, 42, 2, 2), InboxPush::Queued);
+        assert_eq!(sync.seed_receipt(key, 3, 99, 2, 2), InboxPush::Queued);
+        let report = sync.drain_inbox(10, 2);
+        assert!(report.owner_changes >= 1);
+        assert!(report.receipts >= 1);
+        assert_eq!(sync.store().row_by_key(key).unwrap().owner, 42);
+        // Same issuer+ticket is rejected as duplicate even after drain.
+        assert_eq!(sync.seed_receipt(key, 3, 99, 3, 3), InboxPush::DuplicateTicket);
+        assert_eq!(sync.seed_receipt(key, 3, 100, 3, 3), InboxPush::Queued);
+        let _ = sync.drain_inbox(10, 3);
+
+        // Visibility loss on a contact is LastKnown (Hidden), not dead.
+        sync.queue_contact_natives(4, true, [(50, 200, 3)]).unwrap();
+        let _ = sync.apply_slice(100, 4);
+        let ckey = sync.contact_key_for_native(50).unwrap();
+        assert_eq!(sync.seed_visibility_lost(ckey, 4, 4), InboxPush::Queued);
+        let _ = sync.drain_inbox(10, 4);
+        assert_eq!(sync.store().row_by_key(ckey).unwrap().visibility, Visibility::Hidden);
+        assert!(!sync.store().is_dead(ckey));
+
+        // Fill the bounded inbox with critical events that do not merge.
+        let mut overflowed = false;
+        for ticket in 200..210 {
+            match sync.seed_receipt(key, 7, ticket, 5, 5) {
+                InboxPush::Queued => {}
+                InboxPush::OverflowGap => {
+                    overflowed = true;
+                    break;
+                }
+                other => panic!("unexpected push outcome {other:?}"),
+            }
+        }
+        assert!(overflowed, "bounded inbox must report overflow");
+        let metrics = sync.metrics();
+        assert!(metrics.inbox_gap);
+        assert!(metrics.inbox_overflow_dropped > 0);
+        assert!(metrics.events_seeded > 0);
+        assert!(sync.inbox_gap());
+        assert!(sync.clear_inbox_gap_after_reconcile());
+        assert!(!sync.inbox_gap());
+        // Explicit death after drain removes the row and rejects later hints.
+        let key11 = sync.own_key_for_native(11).unwrap();
+        let _ = sync.drain_inbox(10, 5);
+        assert!(sync.inbox().is_empty());
+        assert_eq!(sync.seed_death(key11, 6, 6), InboxPush::Queued);
+        let _ = sync.drain_inbox(10, 6);
+        assert!(sync.store().is_dead(key11));
+    }
+
+    #[test]
+    fn capacity_error_is_explicit_and_does_not_corrupt_feed_state() {
+        let mut config = ProjectionConfig::default();
+        config.own_capacity = 2;
+        let mut sync = ProjectionSync::new(ctx(9, 7), config);
+        // Queueing validates rows; capacity is enforced atomically on first slice.
+        sync.queue_own_natives(1, true, [(1, 100), (2, 100), (3, 100)])
+            .unwrap();
+        let slice = sync.apply_slice(100, 1);
+        assert_eq!(
+            slice.own_error,
+            Some(ProjectionError::CapacityExceeded(
+                skylyn::core::projection::CollectionKind::OwnRoster
+            ))
+        );
+        assert!(slice.own_done && !slice.own_complete);
+        assert!(!sync.own_active());
+        assert_eq!(sync.store().own_len(), 0);
+        assert_eq!(sync.metrics().own_errors, 1);
+        // Wrapper recovers cleanly for a legal feed within capacity.
+        sync.queue_own_natives(2, true, [(1, 100), (2, 100)]).unwrap();
+        let ok = sync.apply_slice(100, 2);
+        assert!(ok.own_done && ok.own_complete && ok.own_error.is_none());
+        assert_eq!(sync.store().own_len(), 2);
+        // Invalid row is reported at queue time and leaves feed idle for retry.
+        assert!(matches!(
+            sync.queue_own_natives(3, false, [(0, 100)]),
+            Err(SyncError::Projection(ProjectionError::InvalidPage))
+        ));
+        assert!(!sync.own_active());
+        assert_eq!(sync.queue_own_natives(3, false, [(5, 100)]), Ok(1));
+        let over = sync.apply_slice(100, 3);
+        assert_eq!(
+            over.own_error,
+            Some(ProjectionError::CapacityExceeded(
+                skylyn::core::projection::CollectionKind::OwnRoster
+            ))
+        );
+        assert_eq!(sync.store().own_len(), 2);
+        assert_eq!(sync.metrics().own_errors, 2);
+    }
+
+    #[test]
+    fn metrics_snapshot_tracks_coverage_memory_and_inbox() {
+        let mut sync = ProjectionSync::with_defaults(ctx(9, 7));
+        let rows: Vec<(i64, i64)> = (1..=200).map(|n| (n, 100 + (n % 7))).collect();
+        sync.queue_own_natives(1, false, rows).unwrap();
+        let first = sync.apply_slice(100, 1);
+        assert!(first.any_progress);
+        let metrics = sync.metrics();
+        assert_eq!(metrics.own_slices, 1);
+        assert_eq!(metrics.contact_slices, 0);
+        assert_eq!(metrics.coverage.own_pending_rows, 100);
+        assert!(metrics.coverage.own_active);
+        assert_eq!(metrics.coverage.context_generation, 1);
+        assert_eq!(metrics.stats.own_upserts, 100);
+        assert!(metrics.memory.own_rows >= 100);
+        assert!(metrics.memory.estimated_total_bytes > 0);
+        assert!(metrics.memory.estimated_total_bytes < metrics.memory.hard_limit_bytes);
+        assert_eq!(metrics.inbox_len, 0);
+        assert_eq!(metrics.events_seeded, 0);
+        // Drain remainder; coverage stays Partial for a partial page.
+        let second = sync.apply_slice(100, 1);
+        assert!(second.own_done);
+        let metrics = sync.metrics();
+        assert_eq!(metrics.own_slices, 2);
+        assert!(!metrics.coverage.own_active);
+        assert_eq!(metrics.coverage.own_pending_rows, 0);
+        assert!(matches!(metrics.coverage.own, Coverage::Partial { .. }));
+        assert_eq!(metrics.memory.own_rows, 200);
+        // Seeded dirty hints are counted and can be applied in bounded batches.
+        let seeded = sync.seed_dirty_hints(1, 1, 50);
+        assert!(seeded > 0);
+        let metrics = sync.metrics();
+        assert_eq!(metrics.events_seeded as usize, seeded);
+        assert!(metrics.inbox_len > 0);
+    }
+}

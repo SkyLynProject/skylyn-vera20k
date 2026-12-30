@@ -9,14 +9,14 @@
   可直接 git log / git push 继续开发。
 
 .PARAMETER RepoUrl
-  要克隆的仓库地址。默认 https://github.com/HaoJun0823/skylyn-vera20k.git
+  要克隆的仓库地址。默认 https://github.com/SkyLynProject/skylyn-vera20k.git
 
 .PARAMETER OutDir
   输出目录（相对或绝对路径）。默认当前目录（"."）。
 
 .EXAMPLE
   .\scripts\make-handoff-zip.ps1
-  .\scripts\make-handoff-zip.ps1 -RepoUrl https://github.com/HaoJun0823/skylyn-vera20k.git -OutDir D:\handoff
+  .\scripts\make-handoff-zip.ps1 -RepoUrl https://github.com/SkyLynProject/skylyn-vera20k.git -OutDir D:\handoff
 
 .NOTES
   代理：优先使用环境变量 HTTP_PROXY/HTTPS_PROXY（本机通常为 127.0.0.1:7890）；
@@ -24,7 +24,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoUrl = 'https://github.com/HaoJun0823/skylyn-vera20k.git',
+    [string]$RepoUrl = 'https://github.com/SkyLynProject/skylyn-vera20k.git',
     [string]$OutDir = '.'
 )
 

@@ -15,6 +15,8 @@ pub const WALL_MIN_STRUCTURES: usize = 4;
 pub const WALL_SEGMENT_CAP: usize = 72;
 pub const WALL_OFFSET_CELLS: i32 = 1;
 pub const BASE_WALL_RADIUS: i32 = 12;
+pub const CLEAR_RING_REVIEW_TICKS: u64 = 45;
+pub const CLEAR_RING_UNIT_CAP: usize = 220;
 
 const CARDINAL: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
@@ -316,6 +318,42 @@ pub fn safe_wall_queue_admitted(c: SafeWallQueueContext) -> bool {
     super::strategic_buildings::two_strip_budget_admits(available, c.committed, c.price)
 }
 
+/// One own ground unit standing on the planned wall ring, with all Host
+/// orderability/hand/role/destination/attack facts already projected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingClearUnit { pub entity: u64, pub cell: Cell, pub eligible: bool }
+/// Native clear-the-ring pass gates: non-emergency, 45-tick review, refinery
+/// and harvester present, fewer than 220 own units, wall type known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClearRingContext {
+    pub forces_enabled: bool, pub tick: u64, pub last_review: Option<u64>,
+    pub refineries: usize, pub harvesters: usize, pub own_units: usize,
+    pub wall_type_known: bool, pub emergency: bool,
+}
+pub fn clear_the_ring_admitted(c: ClearRingContext) -> bool {
+    c.forces_enabled && !c.emergency && c.wall_type_known
+        && c.refineries > 0 && c.harvesters > 0 && c.own_units < CLEAR_RING_UNIT_CAP
+        && c.tick >= c.last_review.map_or(0, |t| t.saturating_add(CLEAR_RING_REVIEW_TICKS))
+}
+/// First eligible own unit parked on the planned ring that has a known free
+/// walkable cell outside the ring (outward_cell prefers outward, nearest).
+/// A wall-owned/unknown cell is never cleared; blocked maps yield None.
+pub fn clear_the_ring_choice(
+    centre: Cell, ring: &[Cell], wall_cells: &BTreeSet<Cell>,
+    occupied: &BTreeSet<Cell>, walkable: &BTreeSet<Cell>, map_size: (u16, u16),
+    units: &[RingClearUnit],
+) -> Option<(u64, Cell, Cell)> {
+    let ring_set: BTreeSet<Cell> = ring.iter().copied().collect();
+    for unit in units {
+        if !unit.eligible || !ring_set.contains(&unit.cell)
+            || wall_cells.contains(&unit.cell) || !walkable.contains(&unit.cell) { continue; }
+        if let Some(to) = outward_cell(&ring_set, occupied, wall_cells, walkable,
+            map_size, centre, unit.cell) {
+            return Some((unit.entity, unit.cell, to));
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +436,40 @@ mod tests {
         assert!(!safe_wall_queue_admitted(SafeWallQueueContext { defense_line_busy: true, ..ready }));
         assert!(!safe_wall_queue_admitted(SafeWallQueueContext { armed_ring: 1, ..ready }));
         assert!(!safe_wall_queue_admitted(SafeWallQueueContext { free: 3_499, ..ready }));
+    }
+    #[test]
+    fn clear_the_ring_requires_native_gates_and_never_clears_walled_or_blocked_units(){
+        let base=ClearRingContext{forces_enabled:true,tick:100,last_review:Some(54),
+            refineries:1,harvesters:1,own_units:40,wall_type_known:true,emergency:false};
+        assert!(clear_the_ring_admitted(base));
+        assert!(!clear_the_ring_admitted(ClearRingContext{emergency:true,..base}));
+        assert!(!clear_the_ring_admitted(ClearRingContext{tick:98,..base}));
+        assert!(clear_the_ring_admitted(ClearRingContext{tick:99,..base}));
+        assert!(!clear_the_ring_admitted(ClearRingContext{refineries:0,..base}));
+        assert!(!clear_the_ring_admitted(ClearRingContext{harvesters:0,..base}));
+        assert!(!clear_the_ring_admitted(ClearRingContext{own_units:220,..base}));
+        assert!(!clear_the_ring_admitted(ClearRingContext{wall_type_known:false,..base}));
+        assert!(!clear_the_ring_admitted(ClearRingContext{forces_enabled:false,..base}));
+        let centre=(10,10);
+        let ring=ring_at(centre,(2,2),WALL_OFFSET_CELLS);
+        let mut walkable:BTreeSet<Cell>=ring.iter().copied().collect();
+        for dy in -3i32..=3{for dx in -3i32..=3{
+            if let (Ok(x),Ok(y))=(u16::try_from(i32::from(centre.0)+dx),u16::try_from(i32::from(centre.1)+dy)){walkable.insert((x,y));}
+        }}
+        let wall_cells=BTreeSet::new();let occupied=BTreeSet::new();
+        let unit=RingClearUnit{entity:7,cell:ring[0],eligible:true};
+        let chosen=clear_the_ring_choice(centre,&ring,&wall_cells,&occupied,&walkable,(64,64),&[unit]);
+        let (entity,from,to)=chosen.expect("eligible ring unit clears outward");
+        assert_eq!(entity,7);assert_eq!(from,unit.cell);assert!(ring.contains(&from));assert!(!ring.contains(&to));
+        // Ineligible/hand/service/harvester/irreplaceable units are not cleared.
+        assert!(clear_the_ring_choice(centre,&ring,&wall_cells,&occupied,&walkable,(64,64),
+            &[RingClearUnit{eligible:false,..unit}]).is_none());
+        // A unit on a wall or unwalkable/unknown cell is never cleared.
+        assert!(clear_the_ring_choice(centre,&ring,&BTreeSet::from([unit.cell]),&occupied,&walkable,(64,64),&[unit]).is_none());
+        let no_walk:BTreeSet<Cell>=walkable.iter().copied().filter(|c|*c!=unit.cell).collect();
+        assert!(clear_the_ring_choice(centre,&ring,&wall_cells,&occupied,&no_walk,(64,64),&[unit]).is_none());
+        // All outward candidates occupied => no fabricated move.
+        let blocked:BTreeSet<Cell>=(0..64).flat_map(|x|(0..64).map(move|y|(x,y))).collect();
+        assert!(clear_the_ring_choice(centre,&ring,&wall_cells,&blocked,&walkable,(64,64),&[unit]).is_none());
     }
 }

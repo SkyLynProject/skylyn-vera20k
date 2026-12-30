@@ -5,14 +5,14 @@ use skylyn::{core::*,ra2::{CellKey,l0::{plan_policy::BuildPlanItem as Item,strat
 fn id(n:i64)->ActorId{ActorId{session:1,native:n,incarnation:n as u64}}
 fn p(x:u16,y:u16)->Post{Post{cell:CellKey(1+i64::from(x)+512*i64::from(y)),xy:(x,y)}}
 fn core(n:i64,x:u16,y:u16,role:Role)->Core{Core{id:id(n),ty:100+n,at:p(x,y),role}}
-fn fighter(n:i64,x:u16,y:u16,d:TargetDomain)->Fighter{Fighter{id:id(n),ty:100+n,at:p(x,y),domain:d,hp:1000,cost:900,idle:true,attacking:false}}
+fn fighter(n:i64,x:u16,y:u16,d:TargetDomain)->Fighter{Fighter{id:id(n),ty:100+n,at:p(x,y),domain:d,hp:1000,cost:900,strength:900,idle:true,attacking:false}}
 fn enemy(n:i64,x:u16,y:u16,d:TargetDomain,building:bool)->Contact{Contact{id:n,ty:200+n,at:p(x,y),hp:300,domain:d,building}}
 fn theater()->t::Frame{
     let donor=core(1,10,10,Role::Yard);let destination=core(2,50,10,Role::Yard);
     let threat=enemy(91,54,10,TargetDomain::Air,false);
     let fighters=vec![fighter(20,12,10,TargetDomain::Land),fighter(21,11,10,TargetDomain::Land),fighter(22,10,11,TargetDomain::Land)];
     let s=Support{actor:fighters[0],donor,destination,threat,post:p(16,10)};
-    t::Frame{at:1,contacts_complete:true,fighters_complete:true,contacts:vec![threat],cores:vec![donor,destination],fighters,support:vec![s],relief:None}
+    t::Frame{at:1,contacts_complete:true,fighters_complete:true,contacts:vec![threat],cores:vec![donor,destination],fighters,support:vec![s],relief:None,..Default::default()}
 }
 fn snap(t:t::Frame)->HostSnapshot{
     let mut assets=t.cores.iter().map(|c|Asset{id:c.id,ty:c.ty,role:c.role,cell:c.at.cell,ready:true,radar:false}).collect::<Vec<_>>();
@@ -20,7 +20,7 @@ fn snap(t:t::Frame)->HostSnapshot{
     assets.push(Asset{id:id(4),ty:104,role:Role::Truck,cell:p(8,10).cell,ready:true,radar:false});
     let actors=assets.iter().map(|a|(a.id,a.ty)).chain(t.fighters.iter().map(|a|(a.id,a.ty))).collect::<Vec<_>>();
     let auth=Authority{epoch:1,allowed:actors.iter().flat_map(|(id,_)|[(*id,Domain::Production),(*id,Domain::Forces),(*id,Domain::Abilities)]).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:t.at,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:t.at,revision:1,host_generation:Fact::Unknown},
         own_handles:actors.iter().map(|(a,_)|a.native).collect(),own_types:actors,own_pages:1,auxiliary:AuxiliaryLines::default(),
         native_land:None,defense:Default::default(),aux_production:Default::default(),autonomous:true,power:Some(100),now:t.at,
         auth,assets,offers:vec![],cash:0,line:Line::Empty,site:None,front:None,district:None};
@@ -35,9 +35,14 @@ impl CommandSink<Order> for Sink{fn submit(&mut self,_:ActorId,action:&Order)->b
     t.contacts[0].domain=TargetDomain::Sea;assert_eq!(t.defense().unwrap().target.domain,TargetDomain::Sea);
     t.contacts[0].at=p(100,100);assert!(t.defense().is_none());
 }
-#[test]fn force_is_hp_weighted_material_not_bounded_front_count(){
+#[test]fn force_is_hp_weighted_native_strength_not_price_or_front_count(){
     let mut t=theater();t.fighters[0].hp=500;t.fighters[1].attacking=true;
-    assert_eq!(t.force(),Some(t::Force{members:3,attacking:1,points:2250}));
+    for u in &mut t.fighters {u.strength=300;}
+    assert_eq!(t.force(),Some(t::Force{members:3,attacking:1,points:750}));
+    t.fighters[0].cost=9999;
+    assert_eq!(t.force().unwrap().points,750);
+    t.fighters[0].strength=0;assert!(t.force().is_none());
+    t.fighters[0].strength=300;
     t.fighters_complete=false;assert!(t.force().is_none());
 }
 #[test]fn duplicate_fighter_identity_is_not_a_complete_force(){

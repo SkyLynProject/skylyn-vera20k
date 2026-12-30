@@ -2,13 +2,42 @@
 //! visibility queries or unavailable typed own intent do not authorize a fire.
 use super::*;
 use super::super::front;
-use skylyn::ra2::runtime::{ability::area as ar,theater::Core};
+use skylyn::ra2::runtime::{ability as planner,ability::area as ar,theater::Core};
 use ar::{Arrival,Class,CoreHealth,Position,Profile,Proof,Row,Sample,Side,WatchRequest};
 use std::collections::{BTreeMap,BTreeSet};
 use vera20k_sdk::{Layer,Relation};
 use aux_production::{flag,integer};
 
 fn empty(n:&str,keys:&[&str])->bool{keys.iter().all(|k|rule(n,k).is_some_and(|v|v.is_empty()))}
+/// Prop 376: only current visible non-disguised hostile Ok(true) is positive;
+/// Err/HIDDEN/Gone/legacy Unsupported keep the prior rule-derived row.
+fn visible_enemy_invulnerable_state(fact:Result<bool,Status>)->bool{matches!(fact,Ok(true))}
+#[cfg(test)]
+mod kind_scope_tests{
+    use super::*;
+    #[test]
+    fn visible_enemy_invulnerable_state_is_positive_only_never_unknown_false(){
+        assert!(visible_enemy_invulnerable_state(Ok(true)));
+        assert!(!visible_enemy_invulnerable_state(Ok(false)));
+        assert!(!visible_enemy_invulnerable_state(Err(Status::Unsupported)));
+        assert!(!visible_enemy_invulnerable_state(Err(Status::NotFound)));
+        assert!(!visible_enemy_invulnerable_state(Err(Status::Gone)));
+        assert!(!visible_enemy_invulnerable_state(Err(Status::Refused)));
+    }
+    #[test]
+    fn area_profiles_accept_only_the_supported_kind_set_and_never_remap_other_native_kinds(){
+        for (name,kind) in [
+            ("multimissile",Kind::Missile),("lightningstorm",Kind::Storm),
+            ("geneticconverter",Kind::Mutator),("psychicdominator",Kind::Dominator),
+            ("ironcurtain",Kind::Curtain),("forceshield",Kind::Shield),
+            ("psychicreveal",Kind::Reveal),("unitdelivery",Kind::Delivery),
+        ]{assert_eq!(area_kind_name(name),Some(kind),"{name}");}
+        for name in ["genericwarhead","ioncannon","hunterseeker","empulse","sonarpulse",
+            "droppod","firestorm","protect","battery"]{
+            assert_eq!(area_kind_name(name),None,"{name} must stay refused without a truthful Kind/facts");
+        }
+    }
+}
 fn bounded(n:&str,key:&str,default:i32,min:i32,max:i32)->Option<i32>{
     integer(n,key,default).filter(|x|(min..=max).contains(x))
 }
@@ -22,13 +51,22 @@ fn warhead(n:&str)->Option<u16>{
     if !(0..=18*256).contains(&v){return None;}
     u16::try_from((v+255)/256).ok()
 }
-pub(super) fn profile(ty:i64)->Option<(String,Profile)>{
-    let n=super::name(ty)?;
-    let kind=match rule(&n,"Type")?.to_ascii_lowercase().as_str(){
+/// Rule-projected area kinds with a complete Host proof/effect/witness path.
+/// Native assist also names GenericWarhead/IonCannon/HunterSeeker (and leaves
+/// EMPulse/SonarPulse/Firestorm/Protect/Battery/DropPod to team scripts), but
+/// those have no truth-preserving existing Kind or Host/SDK target-policy/
+/// effect facts yet; keep them explicitly outside this closed mapping rather
+/// than silently reusing a damaging kind. See HOOK-12H-W14-03.
+fn area_kind_name(name:&str)->Option<Kind>{
+    Some(match name{
         "multimissile"=>Kind::Missile,"lightningstorm"=>Kind::Storm,"geneticconverter"=>Kind::Mutator,
         "psychicdominator"=>Kind::Dominator,"ironcurtain"=>Kind::Curtain,"forceshield"=>Kind::Shield,
         "psychicreveal"=>Kind::Reveal,"unitdelivery"=>Kind::Delivery,_=>return None,
-    };
+    })
+}
+pub(super) fn profile(ty:i64)->Option<(String,Profile)>{
+    let n=super::name(ty)?;
+    let kind=area_kind_name(&rule(&n,"Type")?.to_ascii_lowercase())?;
     for k in ["UseWeeds","UseWeed","ManualControl","UseChargeDrain","PreClick","PostClick","SW.AutoFire","SW.UseAITargeting","SW.VirtualCharge"]{
         if flag(&n,k,false)?{return None;}
     }
@@ -77,15 +115,16 @@ pub(super) fn profile(ty:i64)->Option<(String,Profile)>{
             p.hold=900;
         }
         Kind::Curtain=>{
-            bounded("CombatDamage","IronCurtainDuration",0,1,3600)?;
+            let duration=bounded("CombatDamage","IronCurtainDuration",0,1,3600)?;
             if !empty(&n,&["Protect.Duration","Protect.PowerOutage"]){return None;}
-            p.reach=1;p.guard=2;
+            p.reach=1;p.guard=2;p.hold=u64::try_from(duration).ok()?;
         }
         Kind::Shield=>{
-            bounded("General","ForceShieldDuration",400,1,3600)?;
+            let duration=bounded("General","ForceShieldDuration",400,1,3600)?;
             bounded("General","ForceShieldBlackoutDuration",800,1,3600)?;
             if !empty(&n,&["Protect.Duration","Protect.PowerOutage"]){return None;}
-            p.reach=u16::try_from(bounded("General","ForceShieldRadius",10,1,16)?).ok()?;p.guard=p.reach;
+            p.reach=u16::try_from(bounded("General","ForceShieldRadius",10,1,16)?).ok()?;
+            p.guard=p.reach;p.hold=u64::try_from(duration).ok()?;
         }
         Kind::Reveal=>{
             p.reach=u16::try_from(bounded("General","PsychicRevealRadius",3,1,10)?).ok()?;p.guard=p.reach;
@@ -175,7 +214,14 @@ fn row(me:House,grant:Delegation,raw:i64,own:Option<ActorId>,blocked:&BTreeSet<i
     let cost=client::get(TypeRef(ty),Prop::Cost).ok()?;
     if hp<=0||strength<=0||cost<0{return None;}
     let n=aux_production::name(ty)?;
-    let immune=flag(&n,"Immune",false)?;
+    // Positive visible hostile invulnerability excludes an enemy from the
+    // damageable/targetable row set; it never drops the row from hazards and
+    // unknown/Err preserves the rule-derived baseline.
+    let enemy_invulnerable=side==Side::Enemy&&visible_enemy_invulnerable_state(
+        crate::adapter_facts::visible_enemy_invulnerable(u));
+    let immune=flag(&n,"Immune",false)?||enemy_invulnerable||(own.is_some()&&(
+        crate::adapter_facts::invulnerability_left(u).is_ok_and(|left|left>0)
+            ||matches!(crate::adapter_facts::warping(u),Ok(true))));
     let valuable=class==Class::Building&&(matches!(classify(TypeRef(ty)),Some(Role::Yard|Role::Building(_)))
         ||["Factory","SuperWeapon","SuperWeapon2"].iter().any(|k|rule(&n,k).is_some_and(|v|!v.is_empty()&&!v.eq_ignore_ascii_case("none"))));
     let mech=side==Side::Own&&class==Class::Vehicle&&!blocked.contains(&raw)&&mech(u,ty,grant);
@@ -273,6 +319,38 @@ pub(super) fn samples(me:House,own:&[(ActorId,i64)],t:Option<&Theater>,watches:&
                 }
                 s.arrivals_complete=ok;
             }
+        }else if matches!(w.kind,Kind::Curtain|Kind::Shield)&&!w.protect.is_empty(){
+            let mut ok=true;
+            for raw in &w.protect{
+                if client::budget_left()<FLOOR{ok=false;break;}
+                let Some((id,_))=own.iter().find(|(id,_)|id.native==*raw)else{ok=false;break;};
+                match crate::adapter_facts::invulnerability_left(Techno(id.native)){
+                    Ok(left)=>s.protected.push((*raw,i64::from(left))),
+                    Err(_)=>{ok=false;break;}
+                }
+            }
+            s.protected_complete=ok;
+        }else if w.kind==Kind::Chrono{
+            if let Some(x)=w.chrono.as_ref(){
+                let mut ok=true;
+                for m in &x.members{
+                    if client::budget_left()<FLOOR{ok=false;break;}
+                    let u=Techno(m.raw);
+                    match (client::get(u,Prop::Owner),client::get(u,Prop::Type),
+                        client::get(u,Prop::OnMap),client::get(u,Prop::Cell),
+                        client::get(u,Prop::HealthPercent)){
+                        (Ok(o),Ok(t),Ok(1),Ok(c),Ok(hp))
+                            if o==me.0&&t==m.ty&&hp>0&&c==m.landing.cell.0
+                                &&matches!(crate::adapter_facts::warping(u),Ok(false))=>{
+                            if let Some(class)=class(m.ty){
+                                s.chrono_arrivals.push(Arrival{raw:m.raw,ty:m.ty,at:m.landing,class});
+                            }else{ok=false;break;}
+                        }
+                        _=>{ok=false;break;}
+                    }
+                }
+                s.chrono_arrivals_complete=ok;
+            }
         }else if w.kind.destructive(){
             if let Some(t)=t.filter(|t|t.at==now&&t.contacts_complete){s.contacts=t.contacts.clone();}
             if w.kind==Kind::Storm{s.storm_active=client::get(Global,Prop::IonStormActive).ok().and_then(|v|match v{0=>Some(false),1=>Some(true),_=>None});}
@@ -283,16 +361,38 @@ pub(super) fn samples(me:House,own:&[(ActorId,i64)],t:Option<&Theater>,watches:&
 }
 
 pub(super) fn candidate(me:House,grant:Delegation,t:&Theater,own:&[(ActorId,i64)],blocked:&BTreeSet<i64>,
-    health:&[CoreHealth],provider:&Asset,c:Charge,p:Profile,now:u64)->Option<(i64,Quote,Proof)>{
+    health:&[CoreHealth],provider:ActorId,provider_ty:i64,c:Charge,p:Profile,now:u64,
+    super_ops:Option<&planner::SuperOpsFrame>)->Option<(i64,Quote,Proof)>{
     let core=t.defense().and_then(|f|f.threatened).or_else(||t.cores.iter().copied().find(|c|c.important()))?;
     let mut contacts=t.contacts.clone();
     if contacts.is_empty(){return None;}
+    if let Some(so)=super_ops{if so.at!=now||!so.complete{return None;}}
     let mut pairs=Vec::new();
     if p.kind.destructive(){
         contacts.sort_by_key(|c|(!c.building,std::cmp::Reverse(c.hp),c.id));
         if p.kind==Kind::Mutator{contacts.retain(|c|class(c.ty)==Some(Class::Infantry));}
         if matches!(p.kind,Kind::Missile|Kind::Storm){contacts.retain(|c|c.building);}
-        pairs.extend(contacts.iter().take(3).map(|c|(*c,c.at)));
+        match super_ops{
+            Some(so) if matches!(p.kind,Kind::Missile|Kind::Storm)=>{
+                let plan=planner::strike_target_typed(so,Some(c.ty),p.kind,Some(p.damage),i32::from(p.guard))?;
+                let cell=plan.cell?;let id=plan.enemy?;
+                let c=contacts.iter().find(|c|c.id==id&&c.at.xy==cell).copied()?;
+                pairs.push((c,c.at));
+            }
+            Some(so) if p.kind==Kind::Mutator=>{
+                let cell=planner::genetic_cell_typed(so,Some(c.ty))?;
+                let c=contacts.iter().find(|c|c.at.xy==cell).copied()?;
+                pairs.push((c,c.at));
+            }
+            Some(so) if p.kind==Kind::Dominator=>{
+                let cell=planner::dominator_cell_typed(so,Some(c.ty))
+                    .or_else(||planner::enemy_structure_cell_for_capture(so,c.ty))?;
+                let c=contacts.iter().find(|c|c.at.xy==cell).copied()?;
+                pairs.push((c,c.at));
+            }
+            Some(_)=>return None,
+            None=>pairs.extend(contacts.iter().take(3).map(|c|(*c,c.at))),
+        }
     }else if p.kind==Kind::Curtain{
         for v in t.fighters.iter().filter(|v|v.attacking&&v.domain==m::TargetDomain::Land&&class(v.ty)==Some(Class::Vehicle)).take(4){
             if let Some(&c)=contacts.iter().filter(|c|m::distance(c.at,v.at)<=8).min_by_key(|c|m::distance(c.at,v.at)){pairs.push((c,v.at));}
@@ -302,9 +402,16 @@ pub(super) fn candidate(me:House,grant:Delegation,t:&Theater,own:&[(ActorId,i64)
         if health.iter().any(|h|h.raw==threatened.id.native&&h.ty==threatened.ty&&h.hp.saturating_mul(5)<=h.strength){pairs.push((f.target,threatened.at));}
     }else if p.kind==Kind::Delivery{
         let f=t.defense()?;
-        for (dx,dy) in [(-8,0),(8,0),(0,-8),(0,8),(-8,-8),(-8,8),(8,-8),(8,8)]{
-            if let Some(target)=offset(core.at,dx,dy).filter(|p|contacts.iter().all(|c|m::distance(c.at,*p)>8)&&apron(*p)){pairs.push((f.target,target));}
-            if pairs.len()>=2||client::budget_left()<FLOOR{break;}
+        if let Some(so)=super_ops{
+            let cell=planner::safe_paradrop_cell(so)?;
+            let target=mobility::post(Cell::at(cell.0,cell.1));
+            if (4..=12).contains(&m::distance(core.at,target))
+                &&contacts.iter().all(|c|m::distance(c.at,target)>8)&&apron(target){pairs.push((f.target,target));}
+        }else{
+            for (dx,dy) in [(-8,0),(8,0),(0,-8),(0,8),(-8,-8),(-8,8),(8,-8),(8,8)]{
+                if let Some(target)=offset(core.at,dx,dy).filter(|p|contacts.iter().all(|c|m::distance(c.at,*p)>8)&&apron(*p)){pairs.push((f.target,target));}
+                if pairs.len()>=2||client::budget_left()<FLOOR{break;}
+            }
         }
     }else if p.kind==Kind::Reveal{
         contacts.sort_by_key(|c|m::distance(c.at,core.at));
@@ -317,13 +424,20 @@ pub(super) fn candidate(me:House,grant:Delegation,t:&Theater,own:&[(ActorId,i64)
         if client::budget_left()<FIND_RESERVE+30_000{break;}
         let (apron,all_visible)=terrain(target,&p);
         if !apron{continue;}
+        // 435 exact target-cell + SW TypeRef evidence: only an explicit negative
+        // rejects; Unsupported/old Host/fogged returns None and keeps legacy path.
+        if super::super_target_cell_admits(me,c.ty,target.cell.0)==Some(false){continue;}
         let unseen=if p.kind==Kind::Reveal{unseen(target,p.reach)}else{vec![]};
         if p.kind==Kind::Reveal&&unseen.is_empty(){continue;}
         let Some(rows)=visible_rows(me,grant,&own,target,&p,blocked)else{continue;};
         let proof=Proof{at:now,center:target,profile:p.clone(),own:own.clone(),rows,visible_complete:true,
             apron,all_visible,unseen,storm_clear:p.kind!=Kind::Storm||storm_clear()};
-        let q=Quote{kind:p.kind,at:now,provider:provider.id,provider_ty:provider.ty,raw:c.raw,ty:c.ty,
+        let q=Quote{kind:p.kind,at:now,provider,provider_ty,raw:c.raw,ty:c.ty,
             type_id:TypeRef(c.ty).id(),core,threat,target};
+        if let Some(so)=super_ops{
+            if !planner::super_ops_quote_target_ok_typed(so,p.kind,(target.xy.0,target.xy.1),
+                threat.id,Some(&proof),Some(c.ty)){continue;}
+        }
         let Some(score)=proof.score(q,t,blocked)else{continue;};
         if best.as_ref().is_none_or(|(s,_,_)|score>*s){best=Some((score,q,proof));}
     }
@@ -334,6 +448,12 @@ pub(super) fn admit(me:House,grant:Delegation,q:Quote,f:&Frame,t:&Theater,blocke
     let Some(proof)=f.proof.as_ref().filter(|w|w.profile==p&&w.at==q.at&&w.center==q.target&&w.visible_complete)else{return false;};
     if !provider(me,grant,q.provider.native,q.provider_ty,&n)||!t.contacts.contains(&q.threat)
         ||proof.score(q,t,blocked).is_none(){return false;}
+    if super::super_target_cell_admits(me,q.ty,q.target.cell.0)==Some(false){return false;}
+    if let Some(so)=f.super_ops.as_ref(){
+        if so.at!=q.at||!so.complete{return false;}
+        if !planner::super_ops_quote_target_ok_typed(so,q.kind,(q.target.xy.0,q.target.xy.1),
+            q.threat.id,Some(proof),Some(q.ty)){return false;}
+    }
     let (apron,all_visible)=terrain(q.target,&p);
     if !apron||apron!=proof.apron||all_visible!=proof.all_visible
         ||p.kind==Kind::Storm&&!storm_clear()

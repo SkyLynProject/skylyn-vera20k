@@ -310,3 +310,105 @@ pub fn distinct_type_ids(candidates: &[CoreCandidateFacts], group: CoreGroup) ->
             && core_role(candidate.role, group)
     }).map(|candidate| candidate.type_id).collect()
 }
+
+/// Native build::harvester(): any ResourceGatherer Vehicle in rules order is a
+/// legal candidate, including an Enslaves= mobile refinery. The first income
+/// chain still prefers an ordinary miner (native basic_miner_floor excludes
+/// Enslaves), so both roles stay available instead of permanently excluding
+/// the slave miner from purchase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerCandidateFacts {
+    pub type_id: i64,
+    pub resource_gatherer: bool,
+    pub mobile_slave_refinery: bool,
+    pub native_can_build: bool,
+    pub producer_available: bool,
+    pub cost: i64,
+}
+
+pub fn choose_worker_candidate(candidates: &[WorkerCandidateFacts], first_chain: bool) -> Option<i64> {
+    candidates.iter().copied()
+        .filter(|c| c.resource_gatherer && c.native_can_build && c.producer_available
+            && c.cost > 0 && (!first_chain || !c.mobile_slave_refinery))
+        .next()
+        .map(|c| c.type_id)
+}
+
+#[cfg(test)]
+mod slave_worker_candidate_tests {
+    use super::*;
+    fn row(id: i64, slave: bool) -> WorkerCandidateFacts {
+        WorkerCandidateFacts{type_id:id,resource_gatherer:true,mobile_slave_refinery:slave,
+            native_can_build:true,producer_available:true,cost:1750}
+    }
+    #[test]
+    fn slave_miner_stays_a_valid_worker_but_not_the_first_chain_miner() {
+        let rows=[row(50,false),row(51,true)];
+        assert_eq!(choose_worker_candidate(&rows,true),Some(50));
+        let slave_first=[row(51,true),row(50,false)];
+        assert_eq!(choose_worker_candidate(&slave_first,true),Some(50));
+        assert_eq!(choose_worker_candidate(&slave_first,false),Some(51));
+        assert_eq!(choose_worker_candidate(&[row(51,true)],false),Some(51));
+        assert_eq!(choose_worker_candidate(&[row(51,true)],true),None);
+        let mut unbuyable=row(51,true);unbuyable.native_can_build=false;
+        assert_eq!(choose_worker_candidate(&[unbuyable],false),None);
+        let mut free=row(51,true);free.cost=0;
+        assert_eq!(choose_worker_candidate(&[free],false),None);
+        assert_eq!(choose_worker_candidate(&[],false),None);
+    }
+}
+
+/// Native `rules/prerequisite.rs::PrerequisiteGroup`, the six named groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrerequisiteGroup { Power, Factory, Barracks, Radar, Tech, Proc }
+
+/// Native `rules/prerequisite.rs::Prerequisite`: a named group, a direct
+/// BuildingType array index, or an Ares custom generic group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prerequisite {
+    Group(PrerequisiteGroup),
+    Building(i32),
+    GenericGroup(u32),
+}
+
+/// Only the fully resolved, direct-building conjunction is interpreted here.
+/// Alternate groups, custom/nested prerequisites and overrides are deliberately
+/// left to native admission. Repeated mentions of one missing building are not
+/// multiple missing requirements. Any non-building token makes the answer
+/// unknown (`None`) rather than guessing a single direct requirement.
+pub fn single_missing_direct(
+    reqs: &[Prerequisite],
+    owned: impl Fn(i32) -> Option<bool>,
+) -> Option<i32> {
+    let mut missing = None;
+    for req in reqs {
+        let Prerequisite::Building(index) = *req else { return None; };
+        if !owned(index)? {
+            if missing.is_some_and(|old| old != index) { return None; }
+            missing = Some(index);
+        }
+    }
+    missing
+}
+
+#[cfg(test)]
+mod single_missing_direct_tests {
+    use super::*;
+    #[test]
+    fn direct_requirement_is_specific_and_bounded() {
+        let req = [Prerequisite::Building(1), Prerequisite::Building(2), Prerequisite::Building(2)];
+        assert_eq!(single_missing_direct(&req, |id| Some(id == 1)), Some(2));
+        assert_eq!(single_missing_direct(&req, |_| Some(false)), None);
+        assert_eq!(single_missing_direct(&req, |_| Some(true)), None);
+        assert_eq!(single_missing_direct(&req, |_| None), None);
+        assert_eq!(single_missing_direct(&[], |_| Some(false)), None);
+        // Repeated missing building is one requirement, not ambiguity.
+        let repeated = [Prerequisite::Building(2), Prerequisite::Building(2)];
+        assert_eq!(single_missing_direct(&repeated, |_| Some(false)), Some(2));
+        // Non-building prerequisites are never interpreted as a direct miss.
+        let group = [Prerequisite::Group(PrerequisiteGroup::Power), Prerequisite::Building(2)];
+        assert_eq!(single_missing_direct(&group, |_| Some(false)), None);
+        let generic = [Prerequisite::GenericGroup(6)];
+        assert_eq!(single_missing_direct(&generic, |_| Some(false)), None);
+    }
+}

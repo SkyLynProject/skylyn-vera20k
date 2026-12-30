@@ -18,7 +18,7 @@ fn frame(a:Actor,c:Option<Carrier>,action:Action,targets:Vec<Target>)->HostSnaps
     let own_types=assets.iter().map(|a|(a.id,a.ty)).chain(people.iter().map(|a|(a.id,a.ty))).collect();
     let auth=Authority{epoch:1,allowed:assets.iter().map(|a|(a.id,Domain::Production))
         .chain(people.iter().map(|a|(a.id,Domain::Forces))).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:1,revision:1,host_generation:Fact::Unknown},
         own_handles,own_pages:1,own_types,auxiliary:AuxiliaryLines::default(),native_land:None,defense:Default::default(),
         aux_production:Default::default(),autonomous:true,power:Some(100),now:1,auth,assets,offers:vec![],cash:0,
         line:Line::Empty,site:None,district:None,front:None};
@@ -79,7 +79,7 @@ fn returned(f:&mut HostSnapshot,new_id:bool){
 }
 #[test]fn native_accepted_hint_is_not_board_effect(){
     let mut f=board_frame();let mut r=rt();let mut s=Sink::default();r.advance(&f,&mut s);
-    assert!(r.receipt(NativeReceipt{tick:1,subject:20,code:25,other:21,cell:0,type_id:0,result:Ok(())}));
+    assert!(r.receipt(NativeReceipt{command_id:0,tick:1,subject:20,code:25,other:21,cell:0,type_id:0,result:Ok(())}));
     tick(&mut f,120);boarded(&mut f);assert_ne!(r.advance(&f,&mut s),Report::Observed);
     assert!(r.specialist_trip().is_none());assert_eq!(r.specialist_blocked(),vec![20,21]);
 }
@@ -132,11 +132,62 @@ fn returned(f:&mut HostSnapshot,new_id:bool){
     assert_ne!(r.advance(&f,&mut s),Report::Observed);assert!(r.specialist_trip().is_some());
 }
 #[test]fn timeout_and_same_house_restore_keep_guarded_raw_pair(){
-    let mut f=board_frame();let mut r=rt();let mut s=Sink::default();r.advance(&f,&mut s);
-    tick(&mut f,1000);r.advance(&f,&mut s);assert_eq!(r.specialist_blocked(),vec![20,21]);
-    let state=r.suspend_production();let mut next=rt();next.restore_production(state);
-    tick(&mut f,120);next.advance(&f,&mut s);assert_eq!(next.specialist_blocked(),vec![20,21]);
+    let mut f=board_frame();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    // DR-12H-08/F4: suspend before timeout; the guarded pending raw pair and
+    // exact raw-pair event quarantine survive a same-house restore.
+    tick(&mut f,120);
+    let mut state=r.suspend_production();
+    assert!(state.transport_event(event(f.now+1,20,Transfer::Entered)));
+    let mut next=rt();next.restore_production(state);
+    tick(&mut f,120);next.advance(&f,&mut s);
+    assert_eq!(next.specialist_blocked(),vec![20,21]);
     assert!(next.specialist_trip().is_none());assert_eq!(s.orders.len(),1);
+    // After the 900-tick bound the shared scope retires and local pending is
+    // cleared instead of retaining a permanent unresolved quarantine.
+    tick(&mut f,800);
+    let _=next.advance(&f,&mut s);
+    assert!(next.specialist_blocked().is_empty());
+    assert!(next.specialist_trip().is_none());
+    assert_eq!(s.orders.len(),1,"timeout is not delivery/submission");
+}
+#[test]fn timeout_retires_guarded_scope_clears_pending_and_allows_resubmit(){
+    let mut f=board_frame();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,1000);
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.specialist_blocked().is_empty(),"timed-out scope must not stay blocked");
+    assert!(r.specialist_trip().is_none());
+    assert_eq!(s.orders.len(),1,"timeout never submits or claims delivery");
+    // Bounded 300-tick cooldown ends; the same actor can be submitted again.
+    tick(&mut f,300);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.orders.len(),2);
+}
+#[test]fn board_pending_survives_limbo_passenger_without_loss_fact(){
+    let mut f=board_frame();let mut r=rt();let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    tick(&mut f,120);
+    // F3: passenger is temporarily absent from own_handles/own_types (limbo),
+    // without an authenticated KILLED/HouseTransferred loss fact.
+    f.own_handles.retain(|&raw|raw!=20);
+    f.own_types.retain(|(a,_)|a.native!=20);
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.specialist_blocked(),vec![20,21]);
+    assert_eq!(s.orders.len(),1);
+    // The same ActorId returns on-map: pending is still retained, not canceled.
+    f.own_handles.push(20);
+    f.own_types.push((id(20),who(20).ty));
+    tick(&mut f,120);
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert_eq!(r.specialist_blocked(),vec![20,21]);
+    // The exact transfer event + current carrier cargo then completes normally.
+    boarded(&mut f);
+    tick(&mut f,120);
+    assert!(r.transport_event(ev(f.now-1,Transfer::Entered)));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.specialist_trip().is_some());
+    assert!(r.specialist_blocked().is_empty());
 }
 #[test]fn capture_requires_new_positive_own_building_not_disappearance(){
     let mut f=capture_frame();let mut r=rt();let mut s=Sink::default();assert_eq!(r.advance(&f,&mut s),Report::Submitted);
@@ -219,4 +270,57 @@ fn recruit_frame()->HostSnapshot{
     r.advance(&f,&mut s);tick(&mut f,120);f.cash=4000;r.advance(&f,&mut s);
     tick(&mut f,120);let now=f.now;f.aux_production.specialist_recruit.as_mut().unwrap().at=now;
     f.own_types.push((id(51),710));f.own_handles.push(51);r.advance(&f,&mut s);assert!(s.orders.is_empty());
+}
+
+
+#[test]
+fn round14_board_loss_waits_for_drain_and_never_credits_delivery() {
+    struct TicketSink(NativeTicket, usize);
+    impl CommandSink<Order> for TicketSink {
+        fn submit(&mut self, _:ActorId, _: &Order)->bool { panic!("ticket required") }
+        fn submit_with_ticket(&mut self, _:ActorId, _: &Order)->(bool,Option<NativeTicket>) {
+            self.1+=1; (true,Some(self.0))
+        }
+    }
+    let mut f=board_frame();
+    let mut r=rt();
+    let ticket=NativeTicket{owner:100,key:1_u64<<32};
+    let mut sink=TicketSink(ticket,0);
+    assert_eq!(r.advance(&f,&mut sink),Report::Submitted);
+    assert!(!r.object_killed(1,21)); // same-frame, not post-submission evidence
+    assert!(!r.object_killed(2,99)); // unrelated victim
+    tick(&mut f,1);
+    f.own_handles.retain(|&raw|raw!=21);
+    f.own_types.retain(|(a,_)|a.native!=21);
+    sf(&mut f).choices.clear();
+    sf(&mut f).carriers.clear();
+    assert_ne!(r.advance(&f,&mut sink),Report::Observed);
+    assert_eq!(r.specialist_blocked(),[20,21]); // absence alone
+    assert!(r.object_killed(f.now,21));
+    tick(&mut f,1);
+    assert_ne!(r.advance(&f,&mut sink),Report::Observed);
+    assert_eq!(r.specialist_blocked(),[20,21]); // exact drain still unknown
+    assert!(r.dispatch_receipt(NativeDispatchReceipt{ticket,tick:f.now,
+        state:NativeDispatchState::ReceiverResults,requested:1,applied:0,refused:1,product_entity:None}));
+    tick(&mut f,1);
+    assert_eq!(r.advance(&f,&mut sink),Report::Observed);
+    assert!(r.specialist_blocked().is_empty());
+    assert!(r.specialist_trip().is_none());
+    assert!(r.mobility_ferry_goals().is_empty());
+    assert_eq!(sink.1,1);
+}
+
+#[test]
+fn round14_loaded_passenger_death_is_not_transport_exit() {
+    let mut f=board_frame();
+    let mut r=rt();
+    let mut sink=Sink::default();
+    complete_board(&mut f,&mut r,&mut sink);
+    tick(&mut f,1);
+    assert!(r.object_killed(f.now,20));
+    tick(&mut f,1); // require a census strictly after the death witness
+    assert_eq!(r.advance(&f,&mut sink),Report::Observed);
+    assert!(r.specialist_trip().is_none());
+    assert!(r.mobility_ferry_goals().is_empty());
+    assert_eq!(sink.orders.len(),1);
 }

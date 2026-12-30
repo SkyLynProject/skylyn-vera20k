@@ -1,16 +1,25 @@
 use super::*;
-use skylyn::ra2::runtime::front::{Contact, Front, Unit};
+use skylyn::ra2::runtime::front::{Contact, Front, FrontCoverage, Unit};
 use vera20k_sdk::Relation;
 fn xy(c: Cell) -> (u16, u16) {
     (c.x(), c.y())
 }
 fn visible_enemies(me: House) -> Find {
-    Find::objects()
+    let base = Find::objects()
         .seen_by(me)
         .where_prop(Prop::OnMap, Op::Eq, 1)
-        .where_prop(Prop::Visible, Op::Eq, 1)
-        .where_prop(Prop::HealthPercent, Op::Gt, 0)
-        .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
+        .where_prop(Prop::HealthPercent, Op::Gt, 0);
+    if AUTONOMOUS {
+        // StandardPlayer/seat read gate supports Visible+Relation clauses.
+        base.where_prop(Prop::Visible, Op::Eq, 1)
+            .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
+    } else {
+        // Legacy ClientView refuses object Visible/Relation reads in find
+        // clauses (only seen-object facts Owner/Category/Health/... are
+        // exposed). seen_by(me) already restricts to currently seen objects;
+        // contacts() filters the owner-house Relation below.
+        base
+    }
 }
 
 pub(super) fn contacts(me: House) -> Option<(Vec<Contact>, bool, Vec<skylyn::ra2::runtime::mobility::Contact>,Vec<skylyn::ra2::runtime::aux_production::Contact>)> {
@@ -29,6 +38,16 @@ pub(super) fn contacts(me: House) -> Option<(Vec<Contact>, bool, Vec<skylyn::ra2
         }
         let t = Techno(target);
         let category = client::get(t, Prop::Category).ok()?;
+        if !AUTONOMOUS {
+            // ClientView exposes seen objects' Owner and permits house Relation.
+            // Fail closed if either fact is unavailable on an older Host.
+            let Ok(owner) = client::get(t, Prop::Owner) else { complete = false; continue; };
+            match client::get(House(owner), Prop::Relation) {
+                Ok(r) if r == Relation::Enemy as i64 => {}
+                Ok(_) => continue,
+                Err(_) => { complete = false; continue; }
+            }
+        }
         if category==Category::Aircraft as i64 {
             let c=Cell(client::get(t,Prop::Cell).ok()?);
             if c.0!=NO_HANDLE {
@@ -85,6 +104,12 @@ pub(super) fn contacts(me: House) -> Option<(Vec<Contact>, bool, Vec<skylyn::ra2
     }
     Some((out, complete, air, sea))
 }
+/// FACTS-02 positive own-only risk; Err/Unsupported stays Unknown and leaves
+/// the existing visibility/deployed/selected gates unchanged.
+fn own_risk(u:Techno)->bool{
+    matches!(crate::adapter_facts::has_parasite(u),Ok(true))
+        ||matches!(crate::adapter_facts::own_tank_bunker(u),Ok(Some(_)))
+}
 pub(super) fn ready(u: Techno) -> bool {
     idle(u)
         && client::get(u, Prop::Deployed) == Ok(0)
@@ -106,7 +131,8 @@ pub(super) fn survey(
     captured:&[skylyn::ra2::runtime::specialist::CapturedSite],
     own:&[(ActorId,i64)],
     ground_review:bool,now: u64,
-) -> Option<Front> {
+    cursor:&std::cell::Cell<Option<ActorId>>,
+) -> Option<(Front,Option<FrontCoverage>)> {
     let mut bases:Vec<_> = assets
         .iter()
         .filter(|a| a.ready && (a.role == Role::Yard || AUTONOMOUS && matches!(
@@ -156,9 +182,10 @@ pub(super) fn survey(
             .ok()?
             .min(100)
             * 10;
-        let interruptible = if AUTONOMOUS { engagement::interruptible(u) } else { free(u) };
+        let host_risk=own_risk(u);
+        let interruptible = !host_risk && if AUTONOMOUS { engagement::interruptible(u) } else { free(u) };
         let native=if AUTONOMOUS { engagement::native_basic(u) } else { None };
-        let idle_now=if AUTONOMOUS {native.is_some_and(|n|n.mission==skylyn::ra2::runtime::front::tactical::Mission::Idle)}else{idle(u)};
+        let idle_now=!host_risk&&if AUTONOMOUS {native.is_some_and(|n|n.mission==skylyn::ra2::runtime::front::tactical::Mission::Idle)}else{idle(u)};
         let posts = if !AUTONOMOUS && complete && hp < 1000 && interruptible && client::budget_left() > 260_000 {
             posts(u, TypeRef(ty), c)
         } else {
@@ -166,7 +193,7 @@ pub(super) fn survey(
         };
         let target=native.filter(|n|n.target_in_range==Some(true))
             .map(|n|n.target).filter(|&t| contacts.iter().any(|c|c.target==t));
-        let firing=native.is_some_and(|n|n.can_fire==Some(true) && target.is_some());
+        let firing=!host_risk&&native.is_some_and(|n|n.can_fire==Some(true) && target.is_some());
         units.push(Unit {
             target,
             firing,
@@ -206,6 +233,7 @@ pub(super) fn survey(
         }
     }
     let mut scout_seen=vec![];
+    let mut coverage=None;
     if AUTONOMOUS {
         for cell in points.iter().map(|p|p.0).chain(recon_goals.iter().map(|p|p.cell)) {
             if client::budget_left()<160_000{break;}
@@ -215,16 +243,17 @@ pub(super) fn survey(
             }
         }
         let want_recon=complete&&!other_hazards&&(points.iter().any(|p|!scout_seen.contains(&p.0))||!recon_goals.is_empty());
-        engagement::project(&mut units,&contacts,complete&&!other_hazards,now,priorities,objectives,want_recon,ground_review);
+        coverage=Some(engagement::project(&mut units,&contacts,complete&&!other_hazards,
+            now,priorities,objectives,want_recon,ground_review,cursor));
     }
-    Some(Front {
+    Some((Front {
         points,
         units,
         bases,
         contacts,
         complete,
         scout_seen,
-    })
+    },coverage))
 }
 pub(super) fn valid(
     me: House,

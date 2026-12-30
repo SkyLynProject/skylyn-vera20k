@@ -5,14 +5,14 @@ use skylyn::{core::*,ra2::{CellKey,l0::{plan_policy::BuildPlanItem as Item,strat
 fn id(n:i64)->ActorId{ActorId{session:1,native:n,incarnation:n as u64}}
 fn p(x:u16,y:u16)->Post{Post{cell:CellKey(1+i64::from(x)+512*i64::from(y)),xy:(x,y)}}
 fn core(n:i64,x:u16,y:u16,role:Role)->Core{Core{id:id(n),ty:100+n,at:p(x,y),role}}
-fn fighter(n:i64,x:u16,y:u16,d:TargetDomain)->Fighter{Fighter{id:id(n),ty:100+n,at:p(x,y),domain:d,hp:1000,cost:900,idle:true,attacking:false}}
+fn fighter(n:i64,x:u16,y:u16,d:TargetDomain)->Fighter{Fighter{id:id(n),ty:100+n,at:p(x,y),domain:d,hp:1000,cost:900,strength:900,idle:true,attacking:false}}
 fn enemy(n:i64,x:u16,y:u16,d:TargetDomain,building:bool)->Contact{Contact{id:n,ty:200+n,at:p(x,y),hp:300,domain:d,building}}
 fn theater()->t::Frame{
     let donor=core(1,10,10,Role::Yard);let destination=core(2,50,10,Role::Yard);
     let threat=enemy(91,54,10,TargetDomain::Air,false);
     let fighters=vec![fighter(20,12,10,TargetDomain::Land),fighter(21,11,10,TargetDomain::Land),fighter(22,10,11,TargetDomain::Land)];
     let s=Support{actor:fighters[0],donor,destination,threat,post:p(16,10)};
-    t::Frame{at:1,contacts_complete:true,fighters_complete:true,contacts:vec![threat],cores:vec![donor,destination],fighters,support:vec![s],relief:None}
+    t::Frame{at:1,contacts_complete:true,fighters_complete:true,contacts:vec![threat],cores:vec![donor,destination],fighters,support:vec![s],relief:None,..Default::default()}
 }
 fn snap(t:t::Frame)->HostSnapshot{
     let mut assets=t.cores.iter().map(|c|Asset{id:c.id,ty:c.ty,role:c.role,cell:c.at.cell,ready:true,radar:false}).collect::<Vec<_>>();
@@ -20,7 +20,7 @@ fn snap(t:t::Frame)->HostSnapshot{
     assets.push(Asset{id:id(4),ty:104,role:Role::Truck,cell:p(8,10).cell,ready:true,radar:false});
     let actors=assets.iter().map(|a|(a.id,a.ty)).chain(t.fighters.iter().map(|a|(a.id,a.ty))).collect::<Vec<_>>();
     let auth=Authority{epoch:1,allowed:actors.iter().flat_map(|(id,_)|[(*id,Domain::Production),(*id,Domain::Forces),(*id,Domain::Abilities)]).collect()};
-    let mut f=HostSnapshot{stamp:snapshot::SnapshotStamp{tick:t.at,revision:1,host_generation:Fact::Unknown},
+    let mut f=HostSnapshot{native_production: None,stamp:snapshot::SnapshotStamp{tick:t.at,revision:1,host_generation:Fact::Unknown},
         own_handles:actors.iter().map(|(a,_)|a.native).collect(),own_types:actors,own_pages:1,auxiliary:AuxiliaryLines::default(),
         native_land:None,defense:Default::default(),aux_production:Default::default(),autonomous:true,power:Some(100),now:t.at,
         auth,assets,offers:vec![],cash:0,line:Line::Empty,site:None,front:None,district:None};
@@ -98,6 +98,7 @@ fn retick(f:&mut HostSnapshot,now:u64){
     retick(&mut f,331);f.district.as_mut().unwrap().vehicle=Line::Empty;
     r.advance(&f,&mut s);assert!(r.expansion_plot(f.now).is_none());
     retick(&mut f,346);add(&mut f,30,130,Role::Maker(101),p(16,10));
+    r.object_born(346, 30, Some(6));
     r.advance(&f,&mut s);assert_eq!(r.expansion_plot(f.now).unwrap().actor,id(30));assert_eq!(r.committed(),0);
 }
 #[test]fn maker_does_not_spend_miner_reserve_or_existing_yard(){
@@ -112,21 +113,48 @@ fn retick(f:&mut HostSnapshot,now:u64){
     let mut r=Runtime::new(1,1,1);let mut s=Sink::default();r.advance(&f,&mut s);
     assert_eq!(s.0,[Order::Collect(130,Product::Maker)]);
     let mut revived=Runtime::new(2,2,2);revived.restore_production(r.suspend_production());
+    // Session/grant change: old collect obligation is detached and excluded
+    // from current pending/budget/l2 state.
+    assert_eq!(revived.detached_len(),1);
+    assert_eq!(revived.committed(),0);
+    assert!(!revived.active_pending(CommandScope::Vehicle));
+    assert!(revived.detached_pending(CommandScope::Vehicle));
+    assert!(revived.detached_history_len()>=1);
     rehome(&mut f,2,2);f.district.as_mut().unwrap().vehicle=Line::Empty;retick(&mut f,2);
     assert_ne!(revived.advance(&f,&mut s),Report::Observed);
+    assert_eq!(revived.detached_len(),1);
+    assert!(revived.detached_pending(CommandScope::Vehicle));
     let a=ActorId{session:2,native:32,incarnation:32};f.own_handles.push(32);f.own_types.push((a,130));
-    retick(&mut f,3);assert_eq!(revived.advance(&f,&mut s),Report::Observed);assert_eq!(s.0.len(),1);
+    retick(&mut f,3);assert_ne!(revived.advance(&f,&mut s),Report::Observed);assert_eq!(s.0.len(),1);
+    assert_eq!(revived.committed(),0);
+    assert!(!revived.active_pending(CommandScope::Vehicle));
+    assert!(revived.detached_pending(CommandScope::Vehicle));
 }
 #[test]fn detached_train_auto_delivery_releases_exact_cost_only(){
     let mut f=maker_frame();let mut r=Runtime::new(1,1,1);let mut s=Sink::default();
     r.advance(&f,&mut s);retick(&mut f,301);r.advance(&f,&mut s);
     assert_eq!(r.committed(),3000);
     let mut revived=Runtime::new(302,2,2);revived.restore_production(r.suspend_production());
-    rehome(&mut f,2,2);retick(&mut f,302);revived.advance(&f,&mut s);assert_eq!(revived.committed(),3000);
+    // Old unconfirmed 3000 debt/quotes stay in the detached archive and never
+    // count as current budget, pending or expansion state.
+    assert_eq!(revived.detached_len(),1);
+    assert_eq!(revived.detached_reserved(),3000);
+    assert_eq!(revived.committed(),0);
+    assert!(!revived.active_pending(CommandScope::Vehicle));
+    assert!(revived.detached_pending(CommandScope::Vehicle));
+    assert!(revived.detached_history_len()>=1);
+    rehome(&mut f,2,2);retick(&mut f,302);assert_ne!(revived.advance(&f,&mut s),Report::Observed);
+    assert_eq!(revived.committed(),0);
+    assert_eq!(revived.detached_reserved(),3000);
     let a=ActorId{session:2,native:32,incarnation:32};f.own_handles.push(32);f.own_types.push((a,130));
     f.assets.push(Asset{id:a,ty:130,role:Role::Maker(101),cell:p(16,10).cell,ready:true,radar:false});
-    retick(&mut f,303);assert_eq!(revived.advance(&f,&mut s),Report::Observed);
-    assert_eq!(revived.committed(),0);assert_eq!(revived.expansion_plot(f.now).unwrap().actor,a);
+    retick(&mut f,303);revived.object_born(303, 32, None);
+    assert_ne!(revived.advance(&f,&mut s),Report::Observed);
+    assert_eq!(revived.committed(),0);
+    assert_eq!(revived.detached_reserved(),3000);
+    assert_eq!(revived.detached_len(),1);
+    assert!(revived.detached_pending(CommandScope::Vehicle));
+    assert!(revived.expansion_plot(f.now).is_none());
 }
 fn hospital_frame()->HostSnapshot{
     let mut t=theater();t.support.clear();t.contacts.clear();let mut f=snap(t);
@@ -149,13 +177,29 @@ fn hospital_frame()->HostSnapshot{
     f.aux_production.hospital.as_mut().unwrap().observation=Some(h::Observation::Inside{patient:30,ty:130,facility:31,facility_ty:131,hp:45});
     retick(&mut f,3);assert_ne!(r.advance(&f,&mut s),Report::Observed);
     let mut revived=Runtime::new(4,2,2);revived.restore_production(r.suspend_production());
-    rehome(&mut f,2,2);assert!(revived.specialist_blocked().contains(&30));
+    // Old hospital pending/Recovery is detached: it cannot block, complete or
+    // authorize anything in the new session.
+    assert_eq!(revived.detached_len(),1);
+    assert_eq!(revived.committed(),0);
+    assert!(!revived.active_pending(CommandScope::HospitalService));
+    assert!(revived.detached_pending(CommandScope::HospitalService));
+    assert_eq!(revived.detached_attempt_state(id(30)),Some(AttemptState::Sent));
+    assert!(revived.detached_history_len()>=1);
+    assert!(revived.specialist_blocked().is_empty());
+    assert!(revived.hospital_interest().is_none());
+    rehome(&mut f,2,2);
     let patient=ActorId{session:2,native:30,incarnation:900};let facility=f.own_types.iter().find(|(i,_)|i.native==31).unwrap().0;
     f.own_handles.push(30);f.own_types.push((patient,130));
-    retick(&mut f,4);f.aux_production.hospital.as_mut().unwrap().observation=Some(h::Observation::Returned{patient,ty:130,facility,facility_ty:131,at:p(22,20),hp:90,strength:100});
+    retick(&mut f,4);f.aux_production.hospital.as_mut().unwrap().observation=Some(h::Observation::Returned{patient,ty:130,facility,facility_ty:131,at:p(22,20),hp:90,strength:100,service_clear:true});
     assert_ne!(revived.advance(&f,&mut s),Report::Observed);
-    retick(&mut f,5);f.aux_production.hospital.as_mut().unwrap().observation=Some(h::Observation::Returned{patient,ty:130,facility,facility_ty:131,at:p(22,20),hp:100,strength:100});
-    assert_eq!(revived.advance(&f,&mut s),Report::Observed);assert!(!revived.specialist_blocked().contains(&30));assert_eq!(s.0.len(),1);
+    retick(&mut f,5);f.aux_production.hospital.as_mut().unwrap().observation=Some(h::Observation::Returned{patient,ty:130,facility,facility_ty:131,at:p(22,20),hp:100,strength:100,service_clear:true});
+    assert_ne!(revived.advance(&f,&mut s),Report::Observed);
+    assert!(revived.specialist_blocked().is_empty());
+    assert!(revived.hospital_interest().is_none());
+    assert_eq!(revived.detached_len(),1);
+    assert!(revived.detached_pending(CommandScope::HospitalService));
+    assert_eq!(revived.committed(),0);
+    assert_eq!(s.0.len(),1);
 }
 fn recon_frame()->HostSnapshot{
     let mut f=snap(theater());let t=f.aux_production.theater.as_mut().unwrap();t.support.clear();
@@ -169,8 +213,19 @@ fn recon_frame()->HostSnapshot{
     let mut suspended=r.suspend_production();
     assert!(!suspended.ability_event(2,q.type_id,q.target.cell.0+1));assert!(suspended.ability_event(2,q.type_id,q.target.cell.0));
     let mut revived=Runtime::new(3,2,2);revived.restore_production(suspended);rehome(&mut f,2,2);
+    assert_eq!(revived.detached_len(),1);
+    assert_eq!(revived.committed(),0);
+    assert!(!revived.active_pending(CommandScope::StrategicAbility));
+    assert!(revived.detached_pending(CommandScope::StrategicAbility));
+    assert_eq!(revived.detached_attempt_state(id(3)),Some(AttemptState::Sent));
+    assert!(revived.detached_history_len()>=1);
+    assert!(revived.ability_interest().is_none());
     retick(&mut f,3);let a=f.aux_production.ability.as_mut().unwrap();a.quote=None;a.charge[0].ready=false;a.charge[0].percent=2;
-    assert_eq!(revived.advance(&f,&mut s),Report::Observed);assert!(revived.ability_interest().is_none());assert_eq!(s.0.len(),1);
+    assert_ne!(revived.advance(&f,&mut s),Report::Observed);
+    assert!(revived.ability_interest().is_none());
+    assert_eq!(revived.detached_len(),1);
+    assert!(revived.detached_pending(CommandScope::StrategicAbility));
+    assert_eq!(s.0.len(),1);
 }
 #[test]fn recon_not_a_fog_area_target_or_unrelated_cell(){
     let f=recon_frame();let frame=f.aux_production.ability.as_ref().unwrap();let t=f.aux_production.theater.as_ref().unwrap();
@@ -186,11 +241,145 @@ fn recon_frame()->HostSnapshot{
     r.advance(&f,&mut s);retick(&mut f,301);r.advance(&f,&mut s);
     assert_eq!(s.0,[Order::Expansion{a:ex::Action{plot,from:plot.goal,post:None}}]);
     let mut revived=Runtime::new(302,2,2);revived.restore_production(r.suspend_production());
+    assert_eq!(revived.detached_len(),1);
+    assert_eq!(revived.committed(),0);
+    assert!(!revived.active_pending(CommandScope::Deployment(30)));
+    assert!(revived.detached_pending(CommandScope::Deployment(30)));
+    assert_eq!(revived.detached_attempt_state(id(30)),Some(AttemptState::Sent));
+    assert!(revived.detached_history_len()>=1);
     rehome(&mut f,2,2);f.assets.retain(|a|a.id.native!=30);f.own_handles.retain(|&r|r!=30);f.own_types.retain(|(i,_)|i.native!=30);
     f.assets.iter_mut().find(|a|a.id.native==1).unwrap().cell=plot.origin.cell;
     retick(&mut f,302);assert_ne!(revived.advance(&f,&mut s),Report::Observed);
     let a=ActorId{session:2,native:40,incarnation:40};
     f.own_types.push((a,101));f.own_handles.push(40);
     f.assets.push(Asset{id:a,ty:101,role:Role::Yard,cell:plot.origin.cell,ready:true,radar:false});
-    retick(&mut f,303);assert_eq!(revived.advance(&f,&mut s),Report::Observed);assert_eq!(s.0.len(),1);
+    retick(&mut f,303);revived.object_deployed(303, 30, Some(40), true);
+    assert_ne!(revived.advance(&f,&mut s),Report::Observed);assert_eq!(s.0.len(),1);
+    assert_eq!(revived.detached_len(),1);
+    assert!(revived.detached_pending(CommandScope::Deployment(30)));
+    assert_eq!(revived.detached_attempt_state(id(30)),Some(AttemptState::Sent));
+    assert!(revived.expansion_plot(f.now).is_none());
+}
+
+#[test]
+fn round11_hospital_refusal_requires_exact_receipt_and_clear_outside_witness(){
+    struct TicketSink(Vec<Order>,NativeTicket);
+    impl CommandSink<Order> for TicketSink{
+        fn submit(&mut self,_:ActorId,_:&Order)->bool{panic!("ticketed submission required")}
+        fn submit_with_ticket(&mut self,_:ActorId,o:&Order)->(bool,Option<NativeTicket>){
+            self.0.push(*o);(true,Some(self.1))
+        }
+    }
+    use skylyn::ra2::runtime::production::{Facts,FactoryFact};
+    let mut f=hospital_frame();
+    f.native_production=Some(Facts([FactoryFact::Empty;6]));
+    f.native_land=Some((Line::Empty,Line::Empty));
+    let q=f.aux_production.hospital.as_ref().unwrap().quote.unwrap();
+    let ticket=NativeTicket{owner:42,key:1u64<<32};
+    let mut r=Runtime::new(1,1,1);let mut s=TicketSink(vec![],ticket);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0,[Order::Hospital{q}]);
+    let returned=|clear|h::Observation::Returned{patient:q.patient.id,ty:q.patient.ty,
+        facility:q.facility.id,facility_ty:q.facility.ty,at:q.from,
+        hp:q.hp,strength:q.strength,service_clear:clear};
+    retick(&mut f,2);
+    f.aux_production.hospital.as_mut().unwrap().quote=None;
+    f.aux_production.hospital.as_mut().unwrap().observation=Some(returned(true));
+    r.advance(&f,&mut s);
+    assert!(r.hospital_interest().is_some(),"outside is not refusal");
+    let refusal=NativeDispatchReceipt{ticket,tick:3,state:NativeDispatchState::ReceiverResults,
+        requested:1,applied:0,refused:1,product_entity:None};
+    assert!(!r.dispatch_receipt(NativeDispatchReceipt{
+        ticket:NativeTicket{key:ticket.key+1,..ticket},..refusal}));
+    assert!(r.dispatch_receipt(refusal));
+    retick(&mut f,3);
+    f.aux_production.hospital.as_mut().unwrap().observation=Some(returned(false));
+    r.advance(&f,&mut s);assert!(r.hospital_interest().is_some());
+    retick(&mut f,4);
+    f.aux_production.hospital.as_mut().unwrap().observation=Some(returned(true));
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_interest().is_none());
+    assert!(!r.specialist_blocked().contains(&q.patient.id.native));
+    assert_eq!(s.0.len(),1);
+}
+
+
+#[test]
+fn round13_detached_hospital_refusal_requires_fresh_outside_witness(){
+    struct TicketSink(Vec<Order>,NativeTicket);
+    impl CommandSink<Order> for TicketSink{
+        fn submit(&mut self,_:ActorId,_:&Order)->bool{panic!("ticketed submission required")}
+        fn submit_with_ticket(&mut self,_:ActorId,o:&Order)->(bool,Option<NativeTicket>){
+            self.0.push(*o);(true,Some(self.1))
+        }
+    }
+    use skylyn::ra2::runtime::production::{Facts,FactoryFact};
+    let mut f=hospital_frame();
+    f.native_production=Some(Facts([FactoryFact::Empty;6]));
+    f.native_land=Some((Line::Empty,Line::Empty));
+    let q=f.aux_production.hospital.as_ref().unwrap().quote.unwrap();
+    let ticket=NativeTicket{owner:42,key:1u64<<32};
+    let mut r=Runtime::new(1,1,1);let mut s=TicketSink(vec![],ticket);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert_eq!(s.0,[Order::Hospital{q}]);
+    let mut suspended=r.suspend_production();
+    let mut r=Runtime::new(2,2,2);
+    rehome(&mut f,2,2);
+    let patient=f.own_types.iter().find(|(i,_)|i.native==q.patient.id.native).unwrap().0;
+    let facility=f.own_types.iter().find(|(i,_)|i.native==q.facility.id.native).unwrap().0;
+    let returned=|clear|h::Observation::Returned{patient,ty:q.patient.ty,
+        facility,facility_ty:q.facility.ty,at:q.from,
+        hp:q.hp,strength:q.strength,service_clear:clear};
+    let refusal=NativeDispatchReceipt{ticket,tick:3,state:NativeDispatchState::ReceiverResults,
+        requested:1,applied:0,refused:1,product_entity:None};
+    assert!(!suspended.dispatch_receipt(NativeDispatchReceipt{
+        ticket:NativeTicket{key:ticket.key+1,..ticket},..refusal}));
+    assert!(suspended.dispatch_receipt(refusal));
+    r.restore_production(suspended);
+    assert_eq!(r.detached_len(),1);
+    assert_eq!(r.committed(),0);
+    assert!(!r.active_pending(CommandScope::HospitalService));
+    assert!(r.detached_pending(CommandScope::HospitalService));
+    assert_eq!(r.detached_attempt_state(id(30)),Some(AttemptState::NativeDispatchRefused));
+    assert!(r.detached_history_len()>=1);
+    assert!(r.hospital_interest().is_none());
+    assert!(r.specialist_blocked().is_empty());
+    retick(&mut f,2);
+    f.aux_production.hospital.as_mut().unwrap().quote=None;
+    f.aux_production.hospital.as_mut().unwrap().observation=Some(returned(true));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_interest().is_none(),"detached old quote is not current");
+    retick(&mut f,3);
+    f.aux_production.hospital.as_mut().unwrap().observation=Some(returned(false));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_interest().is_none());
+    retick(&mut f,4);
+    f.aux_production.hospital.as_mut().unwrap().observation=Some(returned(true));
+    assert_ne!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_interest().is_none());
+    assert!(!r.specialist_blocked().contains(&q.patient.id.native));
+    assert_eq!(r.detached_len(),1);
+    assert!(r.detached_pending(CommandScope::HospitalService));
+    assert_eq!(r.detached_attempt_state(id(30)),Some(AttemptState::NativeDispatchRefused));
+    assert_eq!(s.0.len(),1);
+}
+#[test]fn hospital_timeout_releases_scope_and_clears_pending_for_next_quote(){
+    let mut f=hospital_frame();let mut r=Runtime::new(1,1,1);let mut s=Sink::default();
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert!(r.hospital_interest().is_some());
+    // No Inside/Returned witness: timeout must release the shared scope and
+    // clear the local pending instead of blocking all later hospital quotes.
+    retick(&mut f,901);
+    f.aux_production.hospital.as_mut().unwrap().quote=None;
+    assert_eq!(r.advance(&f,&mut s),Report::Observed);
+    assert!(r.hospital_interest().is_none());
+    assert!(!r.active_pending(CommandScope::HospitalService));
+    assert!(r.specialist_blocked().is_empty());
+    // A fresh current quote is admissible after the bounded retry delay.
+    retick(&mut f,901+181);
+    let q=h::Quote{at:f.now,patient:Identity{id:id(30),ty:130},from:p(20,20),hp:40,strength:100,
+        facility:Identity{id:id(31),ty:131},location:p(21,20)};
+    f.aux_production.hospital.as_mut().unwrap().quote=Some(q);
+    assert_eq!(r.advance(&f,&mut s),Report::Submitted);
+    assert!(r.hospital_interest().is_some());
 }

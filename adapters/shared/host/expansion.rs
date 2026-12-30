@@ -3,6 +3,20 @@
 use super::*;
 use skylyn::ra2::{l0::plan_policy::BuildPlanItem as Item,runtime::{expansion::{Action,Plot,Quote,Recruit,Site},theater::Frame,mobility as m,front::rotation::Post}};
 const FLOOR:i32=350_000;
+/// H-09 boundary fact only (never a path-reachability claim): prefer the
+/// exact Host playfield predicate; on old Host/Copilot fall back to the
+/// ground-grid extent when available, otherwise legacy cell props remain.
+fn in_play(c:Cell)->bool{
+    match crate::adapter_facts::is_cell_in_playfield(c){
+        Ok(v)=>v,
+        Err(_)=>match crate::adapter_facts::has_ground_grid(){
+            Ok(true)=>crate::adapter_facts::ground_extent()
+                .or_else(|_|crate::adapter_facts::map_extent())
+                .map_or(true,|(w,h)|c.x()<w&&c.y()<h),
+            _=>true,
+        },
+    }
+}
 fn offset(p:Post,x:i32,y:i32)->Option<Post>{Some(mobility::post(Cell::at(u16::try_from(i32::from(p.xy.0)+x).ok()?,u16::try_from(i32::from(p.xy.1)+y).ok()?)))}
 // Foundation belongs to the native object's art. Rules.Get is rules-INI
 // only; an absent Foundation is not 1x1 or a hard-coded stock size. Measure
@@ -36,6 +50,7 @@ fn size(me:House,into:i64,f:&Frame,verify_origins:bool)->Option<(u16,u16)>{
                 let (ob,overlay)=grid[&(dx,dy)];
                 if dx>=0&&dx<w&&dy>=0&&dy<h{ob==1&&overlay==0}else{ob==0}
             })){continue;}
+            if !yard_origin_matches(crate::adapter_facts::undeploy_origin(u),y.at.xy,w,h){continue;}
             // Projection proves a complete local building-origin scan.
             // In the same callback the Port re-reads the exact rectangle
             // and live yard, not the broad query again: native order()
@@ -72,8 +87,9 @@ fn clear_site(p:Site,from:Option<Post>,facts:(Prop,Prop,i64))->bool{
     for x in 0..p.size.0{for y in 0..p.size.1{
         let Some(q)=offset(p.origin,i32::from(x),i32::from(y))else{return false;};
         let c=Cell(q.cell.0);
+        if !in_play(c){return false;}
         if client::get(c,Prop::Revealed)!=Ok(1)||client::get(c,Prop::BridgeDeck)!=Ok(0)
-            ||client::get(c,facts.0)!=Ok(facts.2)||client::get(c,facts.1)!=Ok(1)||client::get(c,Prop::Ore)!=Ok(0)
+            ||client::get(c,facts.0)!=Ok(facts.2)||client::get(c,facts.1)!=Ok(1)||client::get(c,mineral_prop())!=Ok(0)
             ||Some(q)!=from&&client::get(c,Prop::Obstructed)!=Ok(0){return false;}
     }}
     true
@@ -101,12 +117,13 @@ fn ore(me:House,p:Plot,facts:(Prop,Prop,i64),floor:i32)->Option<Vec<Post>>{ore_s
 fn ore_site(me:House,p:Site,facts:(Prop,Prop,i64),floor:i32)->Option<Vec<Post>>{
     if !native_mineral_view_available() { return None; }
     if client::budget_left()<floor+45_000{return None;}
-    let rows=pages::<128>(Find::cells().near(Cell(p.goal.cell.0),9*256).seen_by(me).where_prop(Prop::Ore,Op::Gt,0),2).complete().ok()?;
+    let rows=pages::<128>(Find::cells().near(Cell(p.goal.cell.0),9*256).seen_by(me).where_prop(mineral_prop(),Op::Gt,0),2).complete().ok()?;
     let mut out=vec![];
     for raw in rows{
         if client::budget_left()<floor{return None;}
         let c=Cell(raw);
-        if client::get(c,Prop::Ore).ok()?>0&&client::get(c,Prop::Revealed)==Ok(1)&&client::get(c,Prop::Obstructed)==Ok(0)
+        if !in_play(c){continue;}
+        if client::get(c,mineral_prop()).ok()?>0&&client::get(c,Prop::Revealed)==Ok(1)&&client::get(c,Prop::Obstructed)==Ok(0)
             &&client::get(c,Prop::BridgeDeck)==Ok(0)&&client::get(c,facts.0)==Ok(facts.2)&&client::get(c,facts.1)==Ok(1){
             out.push(mobility::post(c));
         }
@@ -118,6 +135,144 @@ fn remote(assets:&[Asset],p:Post)->bool{
         Role::Yard=>m::distance(mobility::post(Cell(a.cell.0)),p)>24,
         Role::Building(Item::Refinery)=>m::distance(mobility::post(Cell(a.cell.0)),p)>16,_=>true})
 }
+/// HOOK-12H-UNDEPLOY-01 foundation origin witness for a Yard whose type
+/// declares UndeploysInto: positive Host origin must fit the measured w/h
+/// predicate; None/Err/old Host keep the legacy obstruction scan.
+fn yard_origin_matches(origin:Result<Option<Cell>,Status>,at:(u16,u16),w:i32,h:i32)->bool{
+    let d=if w>2||h>2{1}else{0};
+    let expected=(at.0.saturating_add(d),at.1.saturating_add(d));
+    super::economy_ops::foundation_origin_matches(origin,expected)
+}
+/// F21 ABI-418 positive ClearForDeploy witness at the exact deploy goal cell.
+/// None = old Host/unavailable (legacy path unchanged); Some(true) exact row;
+/// Some(false) = new Host answered without this cell or bounded read failed
+/// (caller rejects rather than widening placement). Preview only, not full
+/// native MCV/deploy/world-occupancy admission.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ExpansionPreview{Legacy,Accept,Reject}
+fn clear_for_deploy_preview_decision(available:bool,rows:Result<Vec<i64>,()>,raw:i64)->ExpansionPreview{
+    if !available{return ExpansionPreview::Legacy;}
+    match rows{Ok(rows) if placement_preview_row(&rows,raw)=>ExpansionPreview::Accept,_=>ExpansionPreview::Reject}
+}
+/// Existing F21 ABI-418 ClearForDeploy preview; preserved as fallback path.
+fn expansion_clear_for_deploy_preview(me:House,into:i64,goal:CellKey)->ExpansionPreview{
+    let available=crate::adapter_facts::clear_for_deploy_available();
+    if !available{return ExpansionPreview::Legacy;}
+    if client::budget_left()<FLOOR+25_000{return ExpansionPreview::Reject;}
+    let mut q=Find::cells().within(Cell(goal.0),1,1).of_type(TypeRef(into)).seen_by(me)
+        .clear_for_deploy();
+    let mut page=[NO_HANDLE;4];
+    let Ok((n,_))=read_page(&mut q,&mut page,0)else{return ExpansionPreview::Reject;};
+    let Some(rows)=page.get(..n).map(|s|s.to_vec())else{return ExpansionPreview::Reject;};
+    clear_for_deploy_preview_decision(available,Ok(rows),goal.0)
+}
+/// F25 ABI-433/434 positive-only safety evidence. Positive requires an
+/// available new Host, valid own live maker/exact yard terms, sufficient
+/// budget, and the exact cell row in the bounded single-cell query. Old Host/
+/// unavailable/terms invalid/empty/other/Err/budget-shortage all return false:
+/// the caller falls back to the existing 418 ClearForDeploy/legacy path and
+/// never fabricates Reject or Accept from a missing/unknown 433/434 answer.
+fn deploy_admit_query_positive(available:bool,terms_ok:bool,budget_ok:bool,
+    rows:Result<Vec<i64>,()>,raw:i64)->bool{
+    available&&terms_ok&&budget_ok&&raw!=NO_HANDLE&&match rows{
+        Ok(rows)=>placement_preview_row(&rows,raw),
+        Err(_)=>false,
+    }
+}
+/// F25 ABI-434 is only a supplemental positive at the own maker's current
+/// cell; other candidate cells or unavailable terms stay fallback Unknown.
+fn deploy_site_query_positive(available:bool,terms_ok:bool,goal_is_maker_cell:bool,
+    budget_ok:bool,rows:Result<Vec<i64>,()>,raw:i64)->bool{
+    deploy_admit_query_positive(available,terms_ok&&goal_is_maker_cell,budget_ok,rows,raw)
+}
+/// Pure maker/yard gate: own, live, on-map, exact maker handle/type, and exact
+/// DeploysInto yard type must all be positively known before querying 433/434.
+#[allow(clippy::too_many_arguments)]
+fn deploy_maker_terms_ok(handle_ok:bool,own:bool,on_map:bool,live:bool,type_matches:bool,
+    yard_type_ok:bool,maker_yard_matches:bool)->bool{
+    handle_ok&&own&&on_map&&live&&type_matches&&yard_type_ok&&maker_yard_matches
+}
+fn deploy_maker_cell(me:House,maker_raw:i64,maker_ty:i64,into:i64)->Option<Cell>{
+    let handle_ok=maker_raw>0&&maker_ty>0&&into>0;
+    if !handle_ok{return None;}
+    let yard_type_ok=classify(TypeRef(into))==Some(Role::Yard);
+    let maker_yard_matches=classify(TypeRef(maker_ty))==Some(Role::Maker(into));
+    if !yard_type_ok||!maker_yard_matches{return None;}
+    let u=Techno(maker_raw);
+    let own=client::get(u,Prop::Owner)==Ok(me.0);
+    let on_map=client::get(u,Prop::OnMap)==Ok(1);
+    let type_matches=client::get(u,Prop::Type)==Ok(maker_ty);
+    let live=client::get(u,Prop::HealthPercent).is_ok_and(|hp|hp>0);
+    let cell=if own&&on_map&&type_matches&&live{
+        client::get(u,Prop::Cell).ok().filter(|raw|*raw!=NO_HANDLE).map(Cell)
+    }else{None};
+    let handle_ok=handle_ok&&cell.is_some();
+    if deploy_maker_terms_ok(handle_ok,own,on_map,live,type_matches,yard_type_ok,maker_yard_matches){cell}else{None}
+}
+/// F25 ABI-433 positive witness at the exact candidate cell only.
+fn deploy_admits_at_positive(me:House,maker_raw:i64,into:i64,goal:CellKey)->bool{
+    let available=crate::adapter_facts::deploy_admits_at_available();
+    let budget_ok=client::budget_left()>=FLOOR+25_000;
+    if !available||!budget_ok{return false;}
+    let mut q=Find::cells().within(Cell(goal.0),1,1).of_type(TypeRef(into))
+        .viewed_by_object(Techno(maker_raw)).deploy_admits_at();
+    let mut page=[NO_HANDLE;4];
+    let rows=read_page(&mut q,&mut page,0).ok()
+        .and_then(|(n,_)|page.get(..n).map(|s|s.to_vec())).ok_or(());
+    let _=me;
+    deploy_admit_query_positive(available,true,budget_ok,rows,goal.0)
+}
+/// F25 ABI-434 supplemental positive only at the exact maker current cell.
+fn deploy_site_admits_positive(me:House,maker_raw:i64,into:i64,maker_cell:Cell,goal:CellKey)->bool{
+    let goal_is_maker_cell=maker_cell.0==goal.0;
+    if !goal_is_maker_cell{return false;}
+    let available=crate::adapter_facts::deploy_site_admits_available();
+    let budget_ok=client::budget_left()>=FLOOR+25_000;
+    if !available||!budget_ok{return false;}
+    let mut q=Find::cells().within(maker_cell,1,1).of_type(TypeRef(into))
+        .viewed_by_object(Techno(maker_raw)).deploy_site_admits();
+    let mut page=[NO_HANDLE;4];
+    let rows=read_page(&mut q,&mut page,0).ok()
+        .and_then(|(n,_)|page.get(..n).map(|s|s.to_vec())).ok_or(());
+    let _=me;
+    deploy_site_query_positive(available,true,goal_is_maker_cell,budget_ok,rows,maker_cell.0)
+}
+/// Pure combination gate: without availability/valid maker-yard terms, or when
+/// neither exact positive witness is present, return the existing 418/legacy
+/// fallback unchanged (never fabricate Reject/Accept).
+#[allow(clippy::too_many_arguments)]
+fn deploy_positive_decision(available433:bool,available434:bool,terms_ok:bool,
+    d433_positive:bool,d434_positive:bool,fallback:ExpansionPreview)->ExpansionPreview{
+    if !terms_ok||(!available433&&!available434){return fallback;}
+    if (available433&&d433_positive)||(available434&&d434_positive){
+        ExpansionPreview::Accept
+    }else{fallback}
+}
+/// F25 deploy preview: consume 433/434 as positive safety witnesses only when
+/// the new-Host availability, own live maker/exact yard terms, exact candidate
+/// cell, and budget gate are valid. Any failure/empty/Err/old Host/invalid
+/// terms falls back to existing 418 ClearForDeploy/legacy semantics. Positive
+/// 433/434 is maker-lifted evidence (418 alone cannot lift the maker), so it
+/// yields Accept for this preview while original clear/footprint/ore/route
+/// checks and later Host deploy admission remain required in project/admit.
+fn expansion_deploy_preview(me:House,into:i64,goal:CellKey,maker_raw:i64,maker_ty:i64)->ExpansionPreview{
+    let avail433=crate::adapter_facts::deploy_admits_at_available();
+    let avail434=crate::adapter_facts::deploy_site_admits_available();
+    if !avail433&&!avail434{return expansion_clear_for_deploy_preview(me,into,goal);}
+    let Some(maker_cell)=deploy_maker_cell(me,maker_raw,maker_ty,into)else{
+        return expansion_clear_for_deploy_preview(me,into,goal);
+    };
+    let p433=if avail433{deploy_admits_at_positive(me,maker_raw,into,goal)}else{false};
+    let p434=if !p433&&avail434&&maker_cell.0==goal.0{
+        deploy_site_admits_positive(me,maker_raw,into,maker_cell,goal)
+    }else{false};
+    if p433||p434{
+        return deploy_positive_decision(avail433,avail434,true,p433,p434,ExpansionPreview::Legacy);
+    }
+    let fallback=expansion_clear_for_deploy_preview(me,into,goal);
+    deploy_positive_decision(avail433,avail434,true,false,false,fallback)
+}
+fn placement_preview_row(rows:&[i64],raw:i64)->bool{rows.iter().any(|&r|r==raw)}
 pub(super) fn project(me:House,grant:Delegation,assets:&[Asset],f:&Frame,old:Option<Plot>,now:u64)->Option<Quote>{
     if !native_mineral_view_available() { return None; }
     if !f.contacts_complete||f.defense().is_some()||!assets.iter().any(|a|a.ready&&a.role==Role::Yard){return None;}
@@ -138,6 +293,9 @@ pub(super) fn project(me:House,grant:Delegation,assets:&[Asset],f:&Frame,old:Opt
             if !remote(assets,goal)||f.contacts.iter().any(|c|m::distance(c.at,goal)<=16){continue;}
             let Some(origin)=offset(goal,-1,-1)else{continue;};
             let p=Plot{actor:a.id,ty:a.ty,into,goal,origin,size};
+            // ABI-418 clear-for-deploy preview is a positive gate on new Hosts;
+            // old Host/Unavailable keeps the existing clear/footprint path.
+            if expansion_deploy_preview(me,p.into,p.goal.cell,p.actor.native,p.ty)==ExpansionPreview::Reject{continue;}
             if !clear(p,from,facts)||!empty_footprint(me,p,FLOOR){continue;}
             let Some(mut ore)=ore(me,p,facts,FLOOR)else{continue;};
             ore.retain(|&cell|m::distance(cell,goal)<=9&&remote(assets,cell));if ore.len()<16{continue;}
@@ -170,12 +328,14 @@ pub(super) fn admit(me:House,grant:Delegation,a:Action,q:Option<&Quote>,f:Option
     // occupancy scan; queued native writes are not applied during this
     // callback. Repeat direct current footprint/ore/route facts and leave
     // final native deployment legality to CanDeploy.
+    if expansion_deploy_preview(me,p.into,p.goal.cell,p.actor.native,p.ty)==ExpansionPreview::Reject{return false;}
     if size(me,p.into,f,false)!=Some(p.size)||!clear(p,a.from,facts)||q.stock()<16{return false;}
     let mut stock=0;
     for p in &q.ore{
         if client::budget_left()<MIN_BUDGET+20_000{return false;}
         let c=Cell(p.cell.0);
-        if client::get(c,Prop::Ore).is_ok_and(|v|v>0)&&client::get(c,Prop::Revealed)==Ok(1)
+        if !in_play(c){continue;}
+        if client::get(c,mineral_prop()).is_ok_and(|v|v>0)&&client::get(c,Prop::Revealed)==Ok(1)
             &&client::get(c,Prop::Obstructed)==Ok(0)&&client::get(c,facts.0)==Ok(facts.2)
             &&client::get(c,facts.1)==Ok(1)&&client::get(c,Prop::BridgeDeck)==Ok(0){stock+=1;if stock>=16{break;}}
     }
@@ -194,6 +354,7 @@ fn access(source:Asset,ty:i64)->Option<(Post,(Prop,Prop,i64))>{
         for (dx,dy) in [(1,0),(0,1),(-1,0),(0,-1),(1,1),(-1,-1),(-1,1),(1,-1)]{
             let Some(p)=offset(at,dx*n,dy*n)else{continue;};
             let c=Cell(p.cell.0);
+            if !in_play(c){continue;}
             let Some(facts)=theater::route(ty,p)else{continue;};
             if client::get(c,Prop::Obstructed)==Ok(0)&&client::get(c,facts.1)==Ok(1){return Some((p,facts));}
         }
@@ -246,7 +407,7 @@ pub(super) fn recruit_admit(me:House,grant:Delegation,id:ActorId,ty:i64,q:Option
     let Some(c)=f.cores.iter().find(|c|c.id==id&&c.ty==q.source_ty&&c.role==Role::Building(Item::Weapons))else{return false;};
     let source=Asset{id,ty:q.source_ty,role:c.role,cell:c.at.cell,ready:true,radar:false};
     if !source_live(me,grant,source)||classify(TypeRef(ty))!=Some(Role::Maker(q.into))
-        ||client::get(TypeRef(ty),Prop::Cost)!=Ok(q.cost)||q.cost<=0||size(me,q.into,f,false)!=Some(q.site.size)
+        ||purchase_cost(TypeRef(ty))!=Ok(q.cost)||q.cost<=0||size(me,q.into,f,false)!=Some(q.site.size)
         ||!remote_cores(f,q.site.goal)||f.contacts.iter().any(|c|m::distance(c.at,q.site.goal)<=16){return false;}
     let Some((p,facts))=access(source,ty)else{return false;};
     // Same callback's positive occupancy survey remains the witness.
@@ -258,11 +419,151 @@ pub(super) fn recruit_admit(me:House,grant:Delegation,id:ActorId,ty:i64,q:Option
     for &p in &q.ore{
         if client::budget_left()<MIN_BUDGET+20_000{return false;}
         let c=Cell(p.cell.0);
-        if m::distance(p,q.site.goal)<=9&&remote_cores(f,p)&&client::get(c,Prop::Ore).is_ok_and(|v|v>0)
+        if m::distance(p,q.site.goal)<=9&&remote_cores(f,p)&&client::get(c,mineral_prop()).is_ok_and(|v|v>0)
             &&client::get(c,Prop::Revealed)==Ok(1)&&client::get(c,Prop::Obstructed)==Ok(0)
             &&client::get(c,Prop::BridgeDeck)==Ok(0)&&client::get(c,facts.0)==Ok(facts.2)&&client::get(c,facts.1)==Ok(1){
             count.insert(p.cell,());if count.len()>=16{return true;}
         }
     }
     false
+}
+
+/// A native-buildable maker of a construction yard belonging to the seat's
+/// country. The explicit Owner gate is deliberately conservative for mods:
+/// native buildability of the vehicle alone does not establish that its
+/// deployment target is an appropriate replacement yard.
+fn recovery_type(me:House,ty:i64,into:i64)->bool{
+    if classify(TypeRef(ty))!=Some(Role::Maker(into))
+        || classify(TypeRef(into))!=Some(Role::Yard){return false;}
+    let Some(country)=client::get(me,Prop::Country).ok()else{return false;};
+    let mut cbuf=[0;128];let mut ybuf=[0;128];
+    let Ok(country)=client::name_of(NameKind::Country,TypeRef(country).id(),&mut cbuf)else{return false;};
+    let Ok(yard)=client::name_of(NameKind::TechnoType,TypeRef(into).id(),&mut ybuf)else{return false;};
+    let includes=|key|rule(yard,key).map(|s|s.split(',').any(|n|n.trim().eq_ignore_ascii_case(country)));
+    includes("Owner")==Some(true)&&includes("ForbiddenHouses")==Some(false)
+        &&rule(yard,"RequiredHouses").is_some_and(|s|s.trim().is_empty()||
+            s.split(',').any(|n|n.trim().eq_ignore_ascii_case(country)))
+}
+/// AP-ECO-01/05 base-loss recovery source revalidation: the emergency MCV
+/// production source must still be a real own ready Weapons factory, not just
+/// a matching raw id/type from a stale quote. Final authority/admission is
+/// checked by Port::submit; this re-read prevents stale recovery targets.
+fn recovery_source_live(me:House,id:ActorId,ty:i64)->bool{
+    let u=Techno(id.native);
+    client::get(u,Prop::Owner)==Ok(me.0)&&client::get(u,Prop::OnMap)==Ok(1)
+        &&client::get(u,Prop::Type)==Ok(ty)
+        &&client::get(u,Prop::Category)==Ok(Category::Building as i64)
+        &&client::get(u,Prop::UnderConstruction)==Ok(0)
+        &&client::get(u,Prop::Health).is_ok_and(|h|h>0)
+        &&classify(TypeRef(ty))==Some(Role::Building(Item::Weapons))
+}
+/// Pure combination used by recovery_admit: fresh quote, live source, and a
+/// valid emergency maker type/price all required (never infer from one half).
+fn recovery_admit_combo(quote_fresh:bool,source_live:bool,candidate_ok:bool)->bool{
+    quote_fresh&&source_live&&candidate_ok
+}
+pub(super) fn recovery_maker(me:House,assets:&[Asset],auth:&Authority,
+    candidates:&[(i64,i64,i64)],now:u64)->Option<skylyn::ra2::runtime::expansion::RecoveryMaker>{
+    if !AUTONOMOUS||assets.iter().any(|a|matches!(a.role,Role::Yard|Role::Maker(_))){return None;}
+    let source=assets.iter().find(|a|a.ready&&a.role==Role::Building(Item::Weapons)
+        &&auth.permits(a.id,Domain::Production)&&recovery_source_live(me,a.id,a.ty))?;
+    let mut rows=candidates.to_vec();rows.sort_by_key(|&(ty,cost,_)|(cost,ty));
+    for (ty,cost,into) in rows {
+        if client::budget_left()<MIN_BUDGET+25_000{return None;}
+        if cost>0&&recovery_type(me,ty,into)&&purchase_cost(TypeRef(ty))==Ok(cost){
+            return Some(skylyn::ra2::runtime::expansion::RecoveryMaker{
+                at:now,source:source.id,source_ty:source.ty,ty,into,cost});
+        }
+    }
+    None
+}
+pub(super) fn recovery_admit(me:House,id:ActorId,ty:i64,
+    quote:Option<skylyn::ra2::runtime::expansion::RecoveryMaker>)->bool{
+    let Some(q)=quote.filter(|q|q.source==id&&q.ty==ty&&q.cost>0
+        &&u64::try_from(client::frame()).ok()==Some(q.at))else{return false;};
+    let source_live=recovery_source_live(me,id,q.source_ty);
+    let candidate_ok=recovery_type(me,ty,q.into)&&purchase_cost(TypeRef(ty))==Ok(q.cost);
+    recovery_admit_combo(true,source_live,candidate_ok)
+}
+
+#[cfg(test)]
+mod recovery_admit_tests {
+    use super::*;
+    #[test]
+    fn recovery_admission_requires_fresh_quote_live_source_and_valid_candidate() {
+        assert!(recovery_admit_combo(true,true,true));
+        assert!(!recovery_admit_combo(false,true,true),"stale quote rejected");
+        assert!(!recovery_admit_combo(true,false,true),"stale/dead/non-weapons source rejected");
+        assert!(!recovery_admit_combo(true,true,false),"invalid maker type/price rejected");
+        assert!(!recovery_admit_combo(false,false,false));
+    }
+    #[test]
+    fn yard_foundation_origin_must_match_large_or_small_anchor(){
+        let at=(10u16,20u16);
+        assert!(yard_origin_matches(Ok(Some(Cell::at(11,21))),at,3,3));
+        assert!(yard_origin_matches(Ok(Some(Cell::at(11,21))),at,4,4));
+        assert!(!yard_origin_matches(Ok(Some(Cell::at(10,20))),at,3,3));
+        assert!(yard_origin_matches(Ok(Some(Cell::at(10,20))),at,2,2));
+        assert!(yard_origin_matches(Ok(None),at,3,3));
+        assert!(yard_origin_matches(Err(Status::Unsupported),at,3,3));
+        assert!(yard_origin_matches(Err(Status::Gone),at,3,3));
+    }
+    #[test]
+    fn deploy_admit_433_434_positive_only_and_fallback_never_fabricates_decision(){
+        // Positive exact-cell row only; every unavailable/empty/other/Err/
+        // budget-shortage term yields false (fallback), never a fabricated answer.
+        assert!(deploy_admit_query_positive(true,true,true,Ok(vec![77,88]),88));
+        assert!(!deploy_admit_query_positive(false,true,true,Ok(vec![88]),88),"old Host unavailable");
+        assert!(!deploy_admit_query_positive(true,false,true,Ok(vec![88]),88),"invalid maker/yard terms");
+        assert!(!deploy_admit_query_positive(true,true,false,Ok(vec![88]),88),"budget shortage");
+        assert!(!deploy_admit_query_positive(true,true,true,Ok(vec![]),88),"empty is not positive");
+        assert!(!deploy_admit_query_positive(true,true,true,Ok(vec![77]),88),"other cell not positive");
+        assert!(!deploy_admit_query_positive(true,true,true,Err(()),88),"Err is not positive");
+        assert!(!deploy_admit_query_positive(true,true,true,Ok(vec![0]),0),"NO_HANDLE never positive");
+        // 434 only supplements positive at the maker current cell.
+        assert!(deploy_site_query_positive(true,true,true,true,Ok(vec![88]),88));
+        assert!(!deploy_site_query_positive(true,true,false,true,Ok(vec![88]),88),"434 other cell no positive");
+        assert!(!deploy_site_query_positive(false,true,true,true,Ok(vec![88]),88),"old Host 434 no positive");
+        assert!(!deploy_site_query_positive(true,true,true,false,Ok(vec![88]),88),"budget short 434 no positive");
+        assert!(!deploy_site_query_positive(true,true,true,true,Err(()),88),"Err 434 no positive");
+        // Empty/Err/budget/invalid 433/434 fall back to the exact existing 418/legacy result.
+        assert_eq!(deploy_positive_decision(true,true,true,false,false,ExpansionPreview::Reject),ExpansionPreview::Reject);
+        assert_eq!(deploy_positive_decision(true,true,true,false,false,ExpansionPreview::Legacy),ExpansionPreview::Legacy);
+        assert_eq!(deploy_positive_decision(true,true,true,false,false,ExpansionPreview::Accept),ExpansionPreview::Accept);
+        // Positive 433 or maker-cell 434 is positive safety evidence (maker-lifted by Host).
+        assert_eq!(deploy_positive_decision(true,false,true,true,false,ExpansionPreview::Reject),ExpansionPreview::Accept);
+        assert_eq!(deploy_positive_decision(false,true,true,false,true,ExpansionPreview::Reject),ExpansionPreview::Accept);
+        assert_eq!(deploy_positive_decision(true,true,true,true,false,ExpansionPreview::Reject),ExpansionPreview::Accept);
+        // Old Host/foreign/hidden/no maker/yard mismatch (terms false or availability false)
+        // never turn into Accept or a fabricated Reject: exact fallback is returned.
+        assert_eq!(deploy_positive_decision(true,true,false,true,true,ExpansionPreview::Legacy),ExpansionPreview::Legacy);
+        assert_eq!(deploy_positive_decision(true,true,false,true,true,ExpansionPreview::Reject),ExpansionPreview::Reject);
+        assert_eq!(deploy_positive_decision(false,false,true,true,true,ExpansionPreview::Legacy),ExpansionPreview::Legacy);
+        assert_eq!(deploy_positive_decision(true,false,true,false,true,ExpansionPreview::Reject),ExpansionPreview::Reject,"434 unavailable cannot accept");
+        assert_eq!(deploy_positive_decision(false,true,true,true,false,ExpansionPreview::Reject),ExpansionPreview::Reject,"433 unavailable cannot accept");
+    }
+    #[test]
+    fn deploy_maker_terms_require_own_live_exact_handle_type_and_yard(){
+        assert!(deploy_maker_terms_ok(true,true,true,true,true,true,true));
+        assert!(!deploy_maker_terms_ok(false,true,true,true,true,true,true),"no/dead maker handle");
+        assert!(!deploy_maker_terms_ok(true,false,true,true,true,true,true),"foreign/hidden maker");
+        assert!(!deploy_maker_terms_ok(true,true,false,true,true,true,true),"hidden/offmap maker");
+        assert!(!deploy_maker_terms_ok(true,true,true,false,true,true,true),"dead maker");
+        assert!(!deploy_maker_terms_ok(true,true,true,true,false,true,true),"maker type mismatch");
+        assert!(!deploy_maker_terms_ok(true,true,true,true,true,false,true),"yard type invalid");
+        assert!(!deploy_maker_terms_ok(true,true,true,true,true,true,false),"DeploysInto mismatch");
+    }
+    #[test]
+    fn clear_for_deploy_preview_requires_exact_positive_cell(){
+        assert!(placement_preview_row(&[77,88],88));
+        assert!(!placement_preview_row(&[],88),"empty page is not positive");
+        assert!(!placement_preview_row(&[77,NO_HANDLE],88),"other/empty rows never confirm");
+        // Old Host/Unavailable keeps legacy path; new Host positive exact cell
+        // accepts; empty/other/Err/incomplete rejects instead of widening.
+        assert_eq!(clear_for_deploy_preview_decision(false,Ok(vec![77]),77),ExpansionPreview::Legacy);
+        assert_eq!(clear_for_deploy_preview_decision(true,Ok(vec![77,88]),88),ExpansionPreview::Accept);
+        assert_eq!(clear_for_deploy_preview_decision(true,Ok(vec![]),88),ExpansionPreview::Reject);
+        assert_eq!(clear_for_deploy_preview_decision(true,Ok(vec![77]),88),ExpansionPreview::Reject);
+        assert_eq!(clear_for_deploy_preview_decision(true,Err(()),88),ExpansionPreview::Reject);
+    }
 }
