@@ -1410,7 +1410,6 @@ fn on_hotkey(e: &ClientEventRecord) {
                     }),
                 large_roster: Default::default(),
                 pending_own_feed: Vec::new(),
-                buildable_types: Default::default(),
             });
             let suspended = st.suspended.remove(&me.0);
             st.run.as_mut().unwrap().restore(suspended);
@@ -1512,7 +1511,6 @@ fn on_hotkey(e: &ClientEventRecord) {
                 }),
             large_roster: Default::default(),
             pending_own_feed: Vec::new(),
-            buildable_types: Default::default(),
         };
         let suspended = st.suspended.remove(&me.0);
         session.restore(suspended);
@@ -1892,7 +1890,6 @@ mod manual_hold_boundary_tests {
                 }),
             large_roster: Default::default(),
             pending_own_feed: Vec::new(),
-            buildable_types: Default::default(),
         };
         (session, actor)
     }

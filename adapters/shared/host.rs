@@ -345,11 +345,6 @@ pub(super) struct Session {
     /// Fresh own slice handed from the last successful survey to an off-phase
     /// callback for incremental ProjectionStore queuing (never on heavy frame).
     pub pending_own_feed: Vec<(i64, i64)>,
-    /// Cached static visible Buildable building type catalog keyed by rule
-    /// digest and refresh tick. Offers are still re-admitted/quoted each frame
-    /// from live own counts, cash and native price reads; only the expensive
-    /// Find scan that enumerates the type catalog is amortized across frames.
-    pub buildable_types: std::cell::RefCell<(u64, u64, Vec<i64>)>,
 }
 const LARGE_ROSTER_THRESHOLD: usize = 32;
 const LARGE_ROSTER_SLICE: usize = 24;
@@ -924,28 +919,13 @@ fn survey(
             && assets.iter().any(|a|a.ready && a.role==Role::Building(skylyn::ra2::l0::plan_policy::BuildPlanItem::Weapons)))
         && assets.iter().any(|a| a.role == Role::Yard && a.ready)
     {
-        let rule_key = RULES_DIGEST.with(|c| c.borrow().unwrap_or(0));
-        let cached_types: Vec<i64> = {
-            let mut cache = session.buildable_types.borrow_mut();
-            let fresh = cache.0 == rule_key && !cache.2.is_empty()
-                && now.saturating_sub(cache.1) < 120;
-            if fresh {
-                cache.2.clone()
-            } else {
-                let scanned = collect(
-                    Find::types(TypeRef::any(NameKind::TechnoType))
-                        .seen_by(me)
-                        .where_prop(Prop::Buildable, Op::Eq, 1)
-                        .where_prop(Prop::Category, Op::Eq, Category::Building as i64),
-                )
-                .unwrap_or_default();
-                if !scanned.is_empty() {
-                    *cache = (rule_key, now, scanned.clone());
-                }
-                scanned
-            }
-        };
-        for raw in cached_types
+        for raw in collect(
+            Find::types(TypeRef::any(NameKind::TechnoType))
+                .seen_by(me)
+                .where_prop(Prop::Buildable, Op::Eq, 1)
+                .where_prop(Prop::Category, Op::Eq, Category::Building as i64),
+        )
+        .unwrap_or_default()
         {
             if client::budget_left() < MIN_BUDGET {
                 offers.clear();break;

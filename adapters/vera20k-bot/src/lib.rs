@@ -2160,7 +2160,6 @@ fn tick() {
                     }),
                 large_roster: Default::default(),
                 pending_own_feed: Vec::new(),
-                buildable_types: Default::default(),
             });
             let suspended = st.suspended.remove(&me.0);
             st.run.as_mut().unwrap().restore(suspended);
