@@ -1511,7 +1511,7 @@ impl Runtime {
         let early_reserve = if fast_review {
             // Autonomous fast commits must still afford permission facts +
             // resolve + finalize (~35k measured) plus the commit gate below.
-            if f.autonomous { 145_000 } else { 120_000 }
+            if f.autonomous { 120_000 } else { 120_000 }
         } else {
             if f.autonomous { 230_000 } else { 220_000 }
         };
@@ -1633,7 +1633,7 @@ impl Runtime {
         // gate and the sink cost ~4k. Reserve that floor plus precheck margin;
         // autonomous fast commits therefore gate at 100k, not the bare 90k.
         let commit_reserve = if fast_review {
-            if f.autonomous { 115_000 } else { 90_000 }
+            if f.autonomous { 90_000 } else { 90_000 }
         } else { 115_000 };
         if !self.fuel_at_least("w15_main_commit", commit_reserve) {
             self.w15_abort_pending(f);

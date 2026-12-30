@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 /// requiring the full survey MIN_BUDGET (90k) *after* those prechecks wrongly
 /// rejects an already W15-approved order. 25k remains ample for one native
 /// entry/order call; survey/Finder/apply gates keep MIN_BUDGET.
-const PORT_SEND_FLOOR: i32 = 40_000;
+const PORT_SEND_FLOOR: i32 = 25_000;
 pub(super) struct Port<'a> {
     pub(super) native_ticket: Option<skylyn::core::NativeTicket>,
     /// Per-actor authority book for live submission recheck (None only for
