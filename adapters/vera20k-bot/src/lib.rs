@@ -1385,16 +1385,26 @@ fn allowed_viewer() -> Option<House> {
     .then_some(h)
 }
 fn unselected(u: Techno) -> bool {
-    // AUTH-01: read the legal own-only OwnSelected fact (prop 333); selected or
-    // unknown/unsupported fails closed instead of assuming the actor is free.
-    matches!(adapter_facts::own_selected(u), Ok(false))
+    // Upstream review reserves OwnSelected (333) as Unsupported so a
+    // deterministic bot cannot diverge across network peers. Unknown/refused
+    // facts still fail closed; explicit Unsupported means no selection hold is
+    // observable and delegated units remain eligible (player holds/revokes are
+    // enforced separately through ManualHolds/CopilotIntent facts).
+    match adapter_facts::own_selected(u) {
+        Ok(false) | Err(vera20k_sdk::Status::Unsupported) => true,
+        _ => false,
+    }
 }
 fn grouped(obj: Techno) -> Option<bool> {
-    // AUTH-01/04: legal own-only OwnControlGroup fact (prop 334): -1 = outside
-    // every group (false), 0..=9 = grouped (true); other/unreadable = Unknown.
+    // OwnControlGroup (334) is likewise reserved Unsupported upstream. Treat
+    // an unsupported read as "not in an observable control group" for the
+    // default Outside-group delegation, while malformed/refused reads remain
+    // Unknown and fail closed. Client-side Copilot continues to use its legal
+    // local client Selected/ControlGroup namespace.
     match adapter_facts::own_control_group(obj) {
         Ok(-1) => Some(false),
         Ok(0..=9) => Some(true),
+        Err(vera20k_sdk::Status::Unsupported) => Some(false),
         _ => None,
     }
 }
